@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output};
 
@@ -73,22 +73,19 @@ pub fn users() -> Result<Vec<User>, String> {
     Ok(list)
 }
 
-pub fn find_profile(configured: i32) -> Result<User, String> {
-    pick_profile(configured, &users()?)
-}
-
-pub fn pick_profile(configured: i32, list: &[User]) -> Result<User, String> {
-    if configured > 0 {
-        if let Some(u) = list.iter().find(|u| u.id == configured) {
-            return Ok(u.clone());
-        }
-        return Err(format!("профиль {} не найден", configured));
+/// Профиль по роли: основной — пользователь 0, рабочий — первый управляемый.
+pub fn resolve(role: &str, list: &[User]) -> Option<User> {
+    if role == crate::config::WORK {
+        list.iter()
+            .filter(|u| u.id > 0 && u.managed)
+            .min_by_key(|u| u.id)
+            .cloned()
+    } else {
+        list.iter()
+            .find(|u| u.id == 0)
+            .or_else(|| list.iter().find(|u| !u.managed))
+            .cloned()
     }
-    list.iter()
-        .filter(|u| u.id > 0 && u.managed)
-        .min_by_key(|u| u.id)
-        .cloned()
-        .ok_or_else(|| "рабочий профиль не найден".to_string())
 }
 
 pub fn sdk() -> i32 {
@@ -133,6 +130,12 @@ pub fn quiet_get(user: i32) -> Result<bool, String> {
 pub fn quiet_set(user: i32, on: bool) -> Result<bool, String> {
     let sdk = sdk();
     let (_, req) = quiet_codes(sdk).ok_or_else(|| format!("Android SDK {} не поддерживается", sdk))?;
+    // Номер транзакции — догадка по версии. Если он не тот, запрос уйдёт в чужой
+    // метод IUserManager, поэтому сначала сверяем чтение с dumpsys user.
+    let listed = users()?.into_iter().find(|u| u.id == user).map(|u| u.quiet).ok_or("профиль не найден")?;
+    if quiet_get(user)? != listed {
+        return Err(format!("Quiet Mode не подтверждён на этой прошивке (SDK {})", sdk));
+    }
     let mut c = Command::new(SERVICE);
     c.args([
         "call",
@@ -258,25 +261,141 @@ pub fn is_disabled(user: i32, pkg: &str) -> Result<bool, String> {
     enabled_state(user, pkg).map(|v| v >= 2)
 }
 
-pub fn disable(user: i32, pkg: &str) -> Result<(), String> {
-    let o = run(PM, &["disable-user", "--user", &user.to_string(), pkg])?;
-    let text = out_of(&o);
+#[derive(Clone, Copy, Debug)]
+pub struct AppState {
+    pub enabled: i32,
+    pub suspended: bool,
+}
+
+/// Разбор `dumpsys package`: состояние приписывается пакету из ближайшего заголовка.
+/// Строка `User N:` без `installed=` — это заголовок другого раздела, а не состояние.
+fn parse_states(text: &str, user: i32) -> BTreeMap<String, AppState> {
+    let needle = format!("User {}:", user);
+    let mut out = BTreeMap::new();
+    let mut cur: Option<&str> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Package [") {
+            cur = rest.split(']').next();
+        } else if t.starts_with(&needle) && t.contains("installed=") {
+            let Some(pkg) = cur else { continue };
+            let mut st = AppState { enabled: 0, suspended: false };
+            for kv in t.split_whitespace() {
+                if let Some(v) = kv.strip_prefix("enabled=") {
+                    st.enabled = v.parse().unwrap_or(0);
+                } else if let Some(v) = kv.strip_prefix("suspended=") {
+                    st.suspended = v == "true";
+                }
+            }
+            out.insert(pkg.to_string(), st);
+        }
+    }
+    out
+}
+
+/// Фактическое состояние нескольких пакетов. `dumpsys package` принимает только ОДИН
+/// фильтр (остальные аргументы игнорируются), поэтому запрос идёт по одному пакету.
+pub fn app_states(user: i32, pkgs: &[String]) -> Result<BTreeMap<String, AppState>, String> {
+    let mut out = BTreeMap::new();
+    for pkg in pkgs {
+        out.extend(parse_states(&out_of(&run(DUMPSYS, &["package", pkg])?), user));
+    }
+    Ok(out)
+}
+
+/// Пакеты, без которых основной профиль перестаёт работать. Префикс покрывает
+/// и вложенные пакеты (`com.android.providers` -> `com.android.providers.media`).
+const PROTECTED: &[&str] = &[
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.phone",
+    "com.android.telecom",
+    "com.android.shell",
+    "com.android.permissioncontroller",
+    "com.android.bluetooth",
+    "com.android.providers",
+    "com.android.webview",
+    "com.google.android.webview",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "com.android.vending",
+];
+
+pub fn protected(pkg: &str) -> bool {
+    PROTECTED.iter().any(|b| match pkg.strip_prefix(b) {
+        Some(rest) => rest.is_empty() || rest.starts_with('.'),
+        None => false,
+    })
+}
+
+/// Пакеты, без которых основной профиль не разблокировать: лаунчер и клавиатура.
+pub fn essentials() -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let mut push = |raw: &str| {
+        let pkg = raw.trim().split('/').next().unwrap_or("");
+        if crate::config::valid_pkg(pkg) {
+            set.insert(pkg.to_string());
+        }
+    };
+    if let Ok(o) = run(
+        CMD,
+        &[
+            "package",
+            "resolve-activity",
+            "--brief",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.HOME",
+        ],
+    ) {
+        if let Some(line) = out_of(&o).lines().map(|l| l.trim()).filter(|l| l.contains('/')).next_back() {
+            push(line);
+        }
+    }
+    if let Ok(o) = run("/system/bin/settings", &["get", "secure", "default_input_method"]) {
+        push(&out_of(&o));
+    }
+    set
+}
+
+/// Ответ системы: код выхода плюс признаки ошибки в тексте.
+fn check(o: &Output) -> Result<String, String> {
+    let text = out_of(o);
     if !o.status.success() || text.contains("Exception") || text.contains("Error") {
         return Err(text.trim().to_string());
     }
-    if is_disabled(user, pkg).unwrap_or(false) {
-        Ok(())
-    } else {
-        Err("система не отключила пакет".into())
-    }
+    Ok(text)
+}
+
+// Команды без проверки состояния: пакетные операции проверяют всю пачку одним запросом.
+pub fn disable_cmd(user: i32, pkg: &str) -> Result<(), String> {
+    check(&run(PM, &["disable-user", "--user", &user.to_string(), pkg])?).map(|_| ())
+}
+
+pub fn enable_cmd(user: i32, pkg: &str) -> Result<(), String> {
+    check(&run(PM, &["enable", "--user", &user.to_string(), pkg])?).map(|_| ())
+}
+
+pub fn suspend_cmd(user: i32, pkg: &str) -> Result<(), String> {
+    check(&run(PM, &["suspend", "--user", &user.to_string(), pkg])?).map(|_| ())
+}
+
+pub fn unsuspend_cmd(user: i32, pkg: &str) -> Result<(), String> {
+    check(&run(PM, &["unsuspend", "--user", &user.to_string(), pkg])?).map(|_| ())
+}
+
+pub fn stop_app(user: i32, pkg: &str) -> Result<(), String> {
+    check(&run(AM, &["stop-app", "--user", &user.to_string(), pkg])?).map(|_| ())
+}
+
+pub fn force_stop(user: i32, pkg: &str) -> Result<(), String> {
+    check(&run(AM, &["force-stop", "--user", &user.to_string(), pkg])?).map(|_| ())
 }
 
 pub fn enable(user: i32, pkg: &str) -> Result<(), String> {
-    let o = run(PM, &["enable", "--user", &user.to_string(), pkg])?;
-    let text = out_of(&o);
-    if !o.status.success() || text.contains("Exception") || text.contains("Error") {
-        return Err(text.trim().to_string());
-    }
+    enable_cmd(user, pkg)?;
     if is_disabled(user, pkg).unwrap_or(false) {
         Err("система не включила пакет".into())
     } else {
@@ -284,45 +403,13 @@ pub fn enable(user: i32, pkg: &str) -> Result<(), String> {
     }
 }
 
-pub fn stop_app(user: i32, pkg: &str) -> Result<(), String> {
-    let o = run(AM, &["stop-app", "--user", &user.to_string(), pkg])?;
-    let text = out_of(&o);
-    if !o.status.success() || text.contains("Exception") || text.contains("Error") {
-        return Err(text.trim().to_string());
-    }
-    Ok(())
-}
-
-pub fn suspend(user: i32, pkg: &str) -> Result<(), String> {
-    let o = run(PM, &["suspend", "--user", &user.to_string(), pkg])?;
-    let text = out_of(&o);
-    if !o.status.success() || text.contains("Exception") || text.contains("Error") {
-        return Err(text.trim().to_string());
-    }
-    if text.contains("state: true") || is_suspended(user, pkg).unwrap_or(false) {
-        return Ok(());
-    }
-    Err("система не приостановила пакет (профиль остановлен?)".into())
-}
-
 pub fn unsuspend(user: i32, pkg: &str) -> Result<(), String> {
-    let o = run(PM, &["unsuspend", "--user", &user.to_string(), pkg])?;
-    let text = out_of(&o);
-    if !o.status.success() || text.contains("Exception") || text.contains("Error") {
-        return Err(text.trim().to_string());
+    unsuspend_cmd(user, pkg)?;
+    if is_suspended(user, pkg).unwrap_or(false) {
+        Err("система не сняла приостановку пакета".into())
+    } else {
+        Ok(())
     }
-    if text.contains("state: false") || !is_suspended(user, pkg).unwrap_or(false) {
-        return Ok(());
-    }
-    Err("система не сняла приостановку пакета".into())
-}
-
-pub fn force_stop(user: i32, pkg: &str) -> Result<(), String> {
-    let o = run(AM, &["force-stop", "--user", &user.to_string(), pkg])?;
-    if !o.status.success() {
-        return Err(out_of(&o).trim().to_string());
-    }
-    Ok(())
 }
 
 pub fn screen_keyguard() -> Result<(bool, bool), String> {
@@ -375,4 +462,59 @@ pub fn top_activity() -> Option<(i32, u64, String)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_codes_are_known_only() {
+        for sdk in 31..=36 {
+            let (get, set) = quiet_codes(sdk).expect("поддерживаемая версия");
+            assert!(get > 0 && set > get);
+        }
+        assert_eq!(quiet_codes(30), None);
+        assert_eq!(quiet_codes(37), None);
+    }
+
+    #[test]
+    fn protected_packages() {
+        assert!(protected("com.android.systemui"));
+        assert!(protected("com.android.providers.media"));
+        assert!(protected("android"));
+        assert!(!protected("com.android.chrome"));
+        assert!(!protected("com.android.provider"));
+    }
+
+    #[test]
+    fn states_are_attributed_to_packages() {
+        let text = "\
+Packages:
+  Package [com.a.b] (1111):
+    userId=10111
+    pkg=Package{2222 com.a.b}
+    User 0: ceDataInode=1 installed=true hidden=false suspended=true stopped=false notLaunched=false enabled=2 instant=false virtual=false
+  Package [com.c.d] (3333):
+    userId=10112
+    User 0: ceDataInode=2 installed=true hidden=false suspended=false stopped=true notLaunched=false enabled=0 instant=false virtual=false
+    User 10: ceDataInode=3 installed=true hidden=false suspended=true stopped=false notLaunched=false enabled=3 instant=false virtual=false
+  Package [com.e.f] (4444):
+    User 0: ceDataInode=4 installed=true hidden=false suspended=false stopped=false notLaunched=false enabled=3 instant=false virtual=false
+      installReason=4
+    User 0:
+  queryable via uses-library:
+";
+        let s = parse_states(text, 0);
+        assert_eq!(s.len(), 3);
+        assert!(s["com.a.b"].suspended);
+        assert_eq!(s["com.a.b"].enabled, 2);
+        assert!(!s["com.c.d"].suspended);
+        assert_eq!(s["com.c.d"].enabled, 0);
+        // Пустой заголовок `User 0:` ниже не должен стирать прочитанное состояние.
+        assert_eq!(s["com.e.f"].enabled, 3);
+        let other = parse_states(text, 10);
+        assert_eq!(other.len(), 1);
+        assert!(other["com.c.d"].suspended);
+    }
 }

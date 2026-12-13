@@ -46,6 +46,10 @@ impl Paths {
     pub fn log(&self) -> PathBuf {
         self.data.join("wpctl.log")
     }
+    /// Последняя ошибка автоматики, которую нужно показать человеку, а не только в журнал.
+    pub fn warning(&self) -> PathBuf {
+        self.data.join("warning")
+    }
     pub fn dex(&self) -> PathBuf {
         self.root.join("bin/icons.dex")
     }

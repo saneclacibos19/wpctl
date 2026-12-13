@@ -128,10 +128,12 @@ const S = {
   iconsTried: false,
   diag: null,
   json: '',
-  loading: false,
   search: '',
   delaySec: 0,
   returnScroll: 0,
+  notice: '',
+  warning: '',
+  role: '',
 };
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
@@ -229,9 +231,9 @@ const DELAY_HINT = {
 };
 const PRESETS = [0, 30, 60, 300, 900, 1800, 3600];
 
-function delayRow(scope, pkg, key, sec, open) {
+function delayRow(scope, pkg, key, sec, open, dis) {
   const pk = pkg ? ` data-pkg="${esc(pkg)}"` : '';
-  return `<button class="delay-row ${open ? 'open' : ''}" data-act="delay" data-scope="${scope}" data-key="${key}" data-sec="${sec}"${pk}>
+  return `<button class="delay-row ${open ? 'open' : ''}" data-act="delay" data-scope="${scope}" data-key="${key}" data-sec="${sec}"${pk}${dis ? ' disabled' : ''}>
     <svg class="i"><use href="#i-timer"/></svg>
     <span class="row-sub">Задержка</span>
     <b class="delay-val">${fmtDelay(sec)}</b>
@@ -239,25 +241,25 @@ function delayRow(scope, pkg, key, sec, open) {
   </button>`;
 }
 
-function toggle(scope, pkg, key, on) {
+function toggle(scope, pkg, key, on, dis) {
   const pk = pkg ? ` data-pkg="${esc(pkg)}"` : '';
-  return `<label class="switch"><input type="checkbox" data-toggle data-scope="${scope}" data-key="${key}"${pk}${on ? ' checked' : ''}><span></span></label>`;
+  return `<label class="switch"><input type="checkbox" data-toggle data-scope="${scope}" data-key="${key}"${pk}${on ? ' checked' : ''}${dis ? ' disabled' : ''}><span></span></label>`;
 }
 
-function ruleBlock(title, sub, scope, pkg, key, on, delay) {
+function ruleBlock(title, sub, scope, pkg, key, on, delay, dis) {
   return `<div class="rule">
     <div class="row">
       <div class="row-text"><div class="row-title">${esc(title)}</div><div class="row-sub">${esc(sub)}</div></div>
-      ${toggle(scope, pkg, key + '_on', on)}
+      ${toggle(scope, pkg, key + '_on', on, dis)}
     </div>
-    ${delayRow(scope, pkg, key + '_delay', delay, on)}
+    ${delayRow(scope, pkg, key + '_delay', delay, on, dis)}
   </div>`;
 }
 
-function switchRow(title, sub, scope, pkg, key, on) {
+function switchRow(title, sub, scope, pkg, key, on, dis) {
   return `<div class="row">
     <div class="row-text"><div class="row-title">${esc(title)}</div><div class="row-sub">${esc(sub)}</div></div>
-    ${toggle(scope, pkg, key, on)}
+    ${toggle(scope, pkg, key, on, dis)}
   </div>`;
 }
 
@@ -277,30 +279,33 @@ function applyThemeFromConfig() {
   if (t) applyTheme(t, true);
 }
 
-async function loadStatus(quiet) {
-  if (S.loading) return;
-  S.loading = true;
-  try {
-    const st = await api('status');
-    if (!st.ok) {
-      if (!quiet) toast(st.error || 'Демон недоступен');
-      return;
-    }
-    S.status = st;
-    applyThemeFromConfig();
-    applyLangFromConfig();
-    applyStaticLang();
-    render();
-    applyLangDom(document.body);
-    const boot = $('boot');
-    if (boot) {
-      boot.classList.add('hide');
-      setTimeout(() => boot.remove(), 400);
-    }
-    if (st.config_error && !quiet) toast(st.config_error);
-  } finally {
-    S.loading = false;
+// Очередь, а не отбрасывание: иначе действие, начатое во время опроса, оставляло бы
+// в интерфейсе устаревшее состояние до следующего опроса.
+let statusQueue = Promise.resolve();
+
+function loadStatus(quiet) {
+  statusQueue = statusQueue.then(() => fetchStatus(quiet), () => fetchStatus(quiet));
+  return statusQueue;
+}
+
+async function fetchStatus(quiet) {
+  const st = await api('status');
+  if (!st.ok) {
+    if (!quiet) toast(st.error || 'Демон недоступен');
+    return;
   }
+  S.status = st;
+  applyThemeFromConfig();
+  applyLangFromConfig();
+  applyStaticLang();
+  render();
+  applyLangDom(document.body);
+  const boot = $('boot');
+  if (boot) {
+    boot.classList.add('hide');
+    setTimeout(() => boot.remove(), 400);
+  }
+  if (st.config_error && !quiet) toast(st.config_error);
 }
 
 function ensureIcons() {
@@ -328,13 +333,37 @@ function render() {
   $('masterSwitch').checked = !!cfg.enabled;
 
   const p = st.profile || {};
+  if (S.role !== p.role) {
+    S.role = p.role;
+    S.available = null;
+    S.availableAt = 0;
+  }
+  const isWork = p.role === 'work';
+  const title = isWork ? tr('Рабочий профиль') : tr('Основной профиль');
+  const h1 = document.querySelector('.top h1');
+  if (h1) h1.textContent = title;
+  document.title = title;
+
   let line;
   if (p.found) {
-    line = `${p.name || tr('Профиль')} · ${p.quiet ? tr('выключен') : tr('включён')} · ${p.running ? tr('активен') : tr('остановлен')}`;
+    line = isWork
+      ? `${tr('Рабочий')} · ${tr('пользователь')} ${p.user} · ${p.quiet ? tr('выключен') : tr('включён')} · ${p.running ? tr('активен') : tr('остановлен')}`
+      : `${tr('Основной')} · ${tr('пользователь')} ${p.user} · ${tr('неактивен')}`;
   } else {
-    line = tr('Рабочий профиль не найден');
+    line = tr('Профиль не найден');
   }
   $('profileLine').textContent = line;
+
+  if (st.notice && st.notice !== S.notice) {
+    S.notice = st.notice;
+    toast(st.notice);
+  }
+  // Ошибка автоматики: показываем один раз, а не только в журнале.
+  const warn = st.warning || '';
+  if (warn !== S.warning) {
+    if (warn) toast(warn);
+    S.warning = warn;
+  }
 
   renderApps();
   renderProfile();
@@ -361,12 +390,15 @@ function renderNav() {
 }
 
 function stateChip(app) {
-  if (!app.installed) return `<span class="chip warn"><svg class="i"><use href="#i-alert"/></svg>нет</span>`;
-  if (app.frozen) {
-    const t = app.applied === 'disable' ? 'отключено' : 'заморожено';
-    return `<span class="chip frozen"><svg class="i"><use href="#i-snow"/></svg>${t}</span>`;
-  }
-  return `<span class="chip good">активно</span>`;
+  const st = S.status || {};
+  const cfg = st.config || {};
+  const p = st.profile || {};
+  if (!app.installed) return `<span class="chip warn"><svg class="i"><use href="#i-alert"/></svg>${tr('нет')}</span>`;
+  if (app.disabled) return `<span class="chip frozen"><svg class="i"><use href="#i-lock"/></svg>${tr('отключено')}</span>`;
+  if (app.suspended) return `<span class="chip frozen"><svg class="i"><use href="#i-snow"/></svg>${tr('приостановлено')}</span>`;
+  if (app.frozen) return `<span class="chip frozen"><svg class="i"><use href="#i-snow"/></svg>${tr('заморожено')}</span>`;
+  if (!cfg.enabled || (p.role === 'work' && p.quiet)) return `<span class="chip mute">${tr('неактивно')}</span>`;
+  return `<span class="chip good">${tr('активно')}</span>`;
 }
 
 function modeRow(scope, pkg, mode) {
@@ -421,8 +453,8 @@ function renderApps() {
   if (!st.profile || !st.profile.found) {
     root.innerHTML = `<div class="card empty">
       <svg class="i"><use href="#i-work"/></svg>
-      <b>Рабочий профиль не найден</b>
-      <p>Создайте профиль или выберите существующий в настройках.</p>
+      <b>${tr('Профиль не найден')}</b>
+      <p>${tr('Выберите профиль в настройках.')}</p>
     </div>`;
     return;
   }
@@ -447,8 +479,7 @@ function renderApps() {
     html += `<div class="card empty">
       <svg class="i"><use href="#i-apps"/></svg>
       <b>Пока пусто</b>
-      <p>Добавьте приложения рабочего профиля.</p>
-      <button class="btn tonal" data-act="edit" style="margin-top:14px"><svg class="i"><use href="#i-plus"/></svg>Добавить приложения</button>
+      <p>Добавьте приложения этого профиля.</p>
     </div>`;
   } else {
     for (const app of apps) {
@@ -473,10 +504,39 @@ function renderProfile() {
   const root = $('tab-profile');
   const p = st.profile || {};
   if (!p.found) {
-    root.innerHTML = `<div class="card empty"><b>Профиль не найден</b><p>Проверьте настройки.</p></div>`;
+    root.innerHTML = `<div class="card empty">
+      <svg class="i"><use href="#i-work"/></svg>
+      <b>${tr('Профиль не найден')}</b>
+      <p>${tr('Выберите профиль в настройках.')}</p>
+    </div>`;
     return;
   }
   const pr = st.config.profile;
+  if (p.role !== 'work') {
+    root.innerHTML = `
+  <div class="hero">
+    <div class="hero-head">
+      <div class="hero-icon"><svg class="i"><use href="#i-home"/></svg></div>
+      <div>
+        <div class="hero-title">${tr('Основной профиль')}</div>
+        <div class="hero-sub">${tr('Пользователь')} ${p.user} · ${tr('неактивен')}</div>
+      </div>
+    </div>
+    <div class="hero-state"><span class="chip mute">${tr('Неактивен')}</span></div>
+  </div>
+
+  <div class="card">
+    <div class="notice"><svg class="i"><use href="#i-info"/></svg>${tr('В основном профиле нельзя менять правила профиля. Переключитесь на рабочий профиль.')}</div>
+  </div>
+
+  <div class="section-title">${tr('Автоматизация профиля')}</div>
+  <div class="card disabled">
+    ${ruleBlock('Остановка после неактивности', 'После выхода из последнего приложения профиля', 'profile', null, 'inactive', pr.inactive.on, pr.inactive.delay, true)}
+    ${ruleBlock('Остановка после экрана', 'Когда гаснет экран', 'profile', null, 'screen', pr.screen.on, pr.screen.delay, true)}
+    ${switchRow('Восстановление при разблокировке', 'Включать профиль, выключенный автоматизацией', 'profile', null, 'auto_restore', pr.auto_restore, true)}
+  </div>`;
+    return;
+  }
   const quiet = !!p.quiet;
   root.innerHTML = `
   <div class="hero">
@@ -488,26 +548,26 @@ function renderProfile() {
       </div>
     </div>
     <div class="hero-state">
-      <span class="chip ${quiet ? 'off' : 'good'}">${quiet ? 'Quiet Mode' : 'Активен'}</span>
-      <span class="chip">${p.running ? 'запущен' : 'остановлен'}</span>
+      <span class="chip ${quiet || !st.config.enabled ? 'mute' : 'good'}">${quiet || !st.config.enabled ? tr('неактивно') : tr('Активен')}</span>
+      <span class="chip">${p.running ? tr('запущен') : tr('остановлен')}</span>
     </div>
   </div>
 
   <div class="card">
     <button class="btn block ${quiet ? '' : 'tonal'}" data-act="profile-toggle" ${p.supported ? '' : 'disabled'}>
       <svg class="i"><use href="#i-power"/></svg>
-      ${quiet ? 'Включить рабочий профиль' : 'Выключить рабочий профиль'}
+      ${quiet ? tr('Включить рабочий профиль') : tr('Выключить рабочий профиль')}
     </button>
-    ${p.supported ? '' : `<div class="notice warn"><svg class="i"><use href="#i-alert"/></svg>Управление Quiet Mode не поддерживается на этой версии Android.</div>`}
-    <div class="notice"><svg class="i"><use href="#i-info"/></svg>Если у профиля отдельный пароль, включение может запросить подтверждение.</div>
+    ${p.supported ? '' : `<div class="notice warn"><svg class="i"><use href="#i-alert"/></svg>${tr('Управление Quiet Mode не поддерживается на этой версии Android.')}</div>`}
+    <div class="notice"><svg class="i"><use href="#i-info"/></svg>${tr('Если у профиля отдельный пароль, включение может запросить подтверждение.')}</div>
   </div>
 
-  <div class="section-title">Автоматизация профиля</div>
+  <div class="section-title">${tr('Автоматизация профиля')}</div>
   <div class="card">
     ${ruleBlock('Остановка после неактивности', 'После выхода из последнего приложения профиля', 'profile', null, 'inactive', pr.inactive.on, pr.inactive.delay)}
     ${ruleBlock('Остановка после экрана', 'Когда гаснет экран', 'profile', null, 'screen', pr.screen.on, pr.screen.delay)}
     ${switchRow('Восстановление при разблокировке', 'Включать профиль, выключенный автоматизацией', 'profile', null, 'auto_restore', pr.auto_restore)}
-    <div class="notice"><svg class="i"><use href="#i-info"/></svg>Можно включить только одно правило: после неактивности или после экрана.</div>
+    <div class="notice"><svg class="i"><use href="#i-info"/></svg>${tr('Можно включить только одно правило: после неактивности или после экрана.')}</div>
   </div>`;
 }
 
@@ -523,12 +583,10 @@ function renderSettings() {
   const st = S.status;
   const cfg = st.config;
   const root = $('tab-settings');
-  const profiles = st.profiles || [];
-  const current = cfg.profile_user || 0;
-  let opts = `<option value="0"${current === 0 ? ' selected' : ''}>${tr('Автоматически')}</option>`;
-  for (const p of profiles) {
-    opts += `<option value="${p.id}"${current === p.id ? ' selected' : ''}>${esc(p.name || tr('Профиль'))} (${p.id})</option>`;
-  }
+  const prof = st.profile || {};
+  const currentTitle = prof.found
+    ? `${prof.role === 'work' ? tr('Рабочий профиль') : tr('Основной профиль')} · ${tr('Пользователь')} ${prof.user}`
+    : tr('Не найден');
   const d = st.daemon || {};
   const log = S.diag && S.diag.log ? S.diag.log : '';
 
@@ -548,12 +606,13 @@ function renderSettings() {
     ${switchRow('Диагностическое логирование', 'Подробные записи в журнал модуля', 'global', null, 'verbose', !!cfg.verbose)}
   </div>
 
-  <div class="section-title">Рабочий профиль</div>
+  <div class="section-title">${tr('Профиль')}</div>
   <div class="card">
-    <div class="row">
-      <div class="row-text"><div class="row-title">Профиль</div><div class="row-sub">Какой профиль контролировать</div></div>
-    </div>
-    <div class="select-wrap"><select id="profileSelect" aria-label="Рабочий профиль">${opts}</select></div>
+    <button class="mode-row" data-act="profile-pick">
+      <span class="mode-icon"><svg class="i"><use href="#${prof.role === 'work' ? 'i-work' : 'i-home'}"/></svg></span>
+      <span class="mode-text"><span class="row-title">${tr('Профиль')}</span><span class="mode-name">${esc(currentTitle)}</span></span>
+      <svg class="i chev"><use href="#i-chevron"/></svg>
+    </button>
   </div>
 
   <div class="section-title">Резервная копия</div>
@@ -668,6 +727,7 @@ function renderSheet() {
   else if (S.sheet === 'export') renderExportSheet();
   else if (S.sheet === 'import') renderImportSheet();
   else if (S.sheet === 'confirm') renderConfirmSheet();
+  else if (S.sheet === 'profile') renderProfileSheet();
   applyLangDom(sheetBody);
 }
 
@@ -891,7 +951,17 @@ function askFreeze(pkg) {
     title: label + ' приложение?',
     body: modeEffect(m, app),
     ok: label,
-    act: () => run(`freeze ${pkg}`, m.id === 'soft' || m.id === 'hard' ? 'Остановлено' : 'Заморожено'),
+    act: async () => {
+      const r = await api(`freeze ${pkg}`);
+      if (!r.ok) {
+        toast(r.error || 'Ошибка');
+        return false;
+      }
+      await loadStatus(true);
+      if (!r.changed) toast('Приложение уже выключено');
+      else toast(m.id === 'soft' || m.id === 'hard' ? 'Остановлено' : 'Заморожено');
+      return true;
+    },
   });
 }
 
@@ -918,10 +988,10 @@ function askApplyGlobal() {
 }
 
 function askRestore() {
-  const n = (S.status.apps || []).filter((a) => a.frozen).length;
+  const n = (S.status && S.status.frozen_total) || 0;
   confirmAction({
     title: 'Восстановить всё?',
-    text: (n ? tr('Будет разморожено приложений: {n}. ', { n }) : '') + tr('Профиль будет включён, если его выключил модуль.'),
+    text: (n ? tr('Будет разморожено приложений: {n}. ', { n }) : '') + tr('Рабочий профиль будет включён, если его выключил модуль.'),
     ok: 'Восстановить',
     act: () => run('restore-all', 'Состояние восстановлено'),
   });
@@ -956,6 +1026,8 @@ function renderDetailSheet() {
   const emode = app.effective_mode || 'suspend';
   const mi = modeInfo(emode);
   const freezeLabel = mi.id === 'disable' ? 'Отключить' : mi.id === 'suspend' ? 'Приостановить' : 'Остановить';
+  // Выключено не модулем (пользователь, админ устройства): такое состояние не трогаем.
+  const foreign = !app.frozen && (app.disabled || app.suspended);
 
   sheetBody.innerHTML = `
     <div class="sheet-head">
@@ -974,10 +1046,11 @@ function renderDetailSheet() {
     <div class="detail-actions">
       ${app.frozen
         ? `<button class="btn tonal" data-act="unfreeze" data-pkg="${esc(app.pkg)}"><svg class="i"><use href="#i-play"/></svg>Разморозить</button>`
-        : `<button class="btn" data-act="freeze" data-pkg="${esc(app.pkg)}" ${app.installed && !quiet ? '' : 'disabled'}><svg class="i"><use href="#${mi.icon}"/></svg>${freezeLabel}</button>`}
+        : `<button class="btn" data-act="freeze" data-pkg="${esc(app.pkg)}" ${app.installed && !quiet && !foreign ? '' : 'disabled'}><svg class="i"><use href="#${mi.icon}"/></svg>${freezeLabel}</button>`}
       <button class="btn danger" data-act="remove" data-pkg="${esc(app.pkg)}"><svg class="i"><use href="#i-trash"/></svg>Удалить</button>
     </div>
     ${quiet ? `<div class="notice warn"><svg class="i"><use href="#i-alert"/></svg>Профиль выключен. Операции с приложениями временно недоступны.</div>` : ''}
+    ${foreign ? `<div class="notice warn"><svg class="i"><use href="#i-alert"/></svg>${tr('Выключено не модулем. Модуль это состояние не меняет.')}</div>` : ''}
 
     <div class="section-title" style="margin-left:4px">Правила</div>
     <div class="rules-card">
@@ -1016,6 +1089,31 @@ function renderAddSheet() {
       <button class="btn block" id="addBtn" data-act="apply" ${S.available ? '' : 'disabled'}>${tr('Применить')}${S.available ? ' · ' + S.pickSel.size : ''}</button>
     </div>`;
   renderPickList(S.search);
+}
+
+/* ---------------- profile picker ---------------- */
+
+function renderProfileSheet() {
+  const st = S.status || {};
+  const cur = (st.profile && st.profile.role) || '';
+  const rows = (st.profiles || []).map((p) => {
+    const isWork = p.role === 'work';
+    const title = isWork ? tr('Рабочий профиль') : tr('Основной профиль');
+    const sub = p.available
+      ? `${tr('Пользователь')} ${p.id} · ${isWork ? (p.quiet ? tr('выключен') : tr('включён')) : tr('неактивен')}`
+      : tr('Не найден');
+    return `<button class="mode-card${p.role === cur ? ' on' : ''}" data-pick-profile="${p.role}" ${p.available ? '' : 'disabled'}>
+      <span class="mode-card-icon"><svg class="i"><use href="#${isWork ? 'i-work' : 'i-home'}"/></svg></span>
+      <span class="mode-card-text"><span class="mode-card-title">${esc(title)}</span><span class="mode-card-tag">${esc(sub)}</span></span>
+    </button>`;
+  }).join('');
+  sheetBody.innerHTML = `
+    <div class="sheet-head">
+      <h2 id="sheetTitle">${tr('Профиль')}</h2>
+      ${SHEET_CLOSE}
+    </div>
+    <p class="sheet-lead">${tr('Выберите профиль для управления.')}</p>
+    <div class="mode-grid">${rows}</div>`;
 }
 
 /* ---------------- export / import ---------------- */
@@ -1152,6 +1250,18 @@ function bindEvents() {
       leaveSheet();
       return;
     }
+    const pp = e.target.closest('[data-pick-profile]');
+    if (pp) {
+      if (pp.disabled) return;
+      const role = pp.dataset.pickProfile;
+      const cur = (S.status && S.status.profile && S.status.profile.role) || '';
+      if (role === cur) {
+        closeSheet();
+        return;
+      }
+      if (await run(`cfg profile=${role}`, 'Профиль сменён')) closeSheet();
+      return;
+    }
     const pm = e.target.closest('[data-pick-mode]');
     if (pm) {
       const c = S.sheetCtx;
@@ -1245,6 +1355,8 @@ function bindEvents() {
       }
       if (ok === false) act.disabled = false;
       else leaveSheet();
+    } else if (a === 'profile-pick') {
+      openSheet('profile');
     } else if (a === 'diag') {
       const d = await api('diag');
       if (d.ok) {
@@ -1271,10 +1383,6 @@ function bindEvents() {
     const t = e.target;
     if (t.id === 'masterSwitch') {
       await run(`cfg enabled=${t.checked ? 1 : 0}`, t.checked ? 'Автоматизация включена' : 'Автоматизация выключена');
-      return;
-    }
-    if (t.id === 'profileSelect') {
-      await run(`cfg profile_user=${t.value}`, 'Профиль выбран');
       return;
     }
     if (t.matches('[data-toggle]')) {

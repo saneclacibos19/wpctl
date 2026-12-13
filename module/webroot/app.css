@@ -150,6 +150,7 @@ body::before {
 }
 .card.soft { box-shadow: var(--shadow-soft); }
 .card.flat { background: var(--surface-2); box-shadow: none; }
+.card.disabled { opacity: .5; pointer-events: none; }
 
 /* ---------- rows ---------- */
 .row {
@@ -310,6 +311,7 @@ body::before {
 .chip.good { background: var(--success-bg); color: var(--success); }
 .chip.warn { background: var(--warn-bg); color: var(--warn); }
 .chip.off { background: var(--danger-bg); color: var(--danger); }
+.chip.mute { background: var(--surface-2); color: var(--muted); }
 .chip .i { width: 13px; height: 13px; }
 
 .chev { color: var(--muted); width: 20px; height: 20px; }

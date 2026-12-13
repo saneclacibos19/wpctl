@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md)
 
-A root module for Android that manages apps in an existing work profile, and the work profile itself, through stock system calls. One Rust daemon, a Material 3 WebUI, and no APK, Zygisk, LSPosed, network access or PC.
+A root module for Android that manages apps in the main and work profiles, and the work profile itself, through stock system calls. One Rust daemon, a Material 3 WebUI, and no APK, Zygisk, LSPosed, network access or PC.
 
 [![Android 12 to 16](https://img.shields.io/badge/Android-12%E2%80%9316-3DDC84?logo=android&logoColor=white)](#installation)
 [![arm64](https://img.shields.io/badge/ABI-arm64-5B5BD6)](#installation)
@@ -31,7 +31,8 @@ A root module for Android that manages apps in an existing work profile, and the
 - Edit mode: adds work profile apps and removes managed ones in one pass, with search, icons and multiple selection.
 - Manual freeze and unfreeze. Removing an app from the list restores the state it had before.
 - Global rules with per-app overrides, a per-app automation switch, and a one-tap return to the global rules.
-- Quiet Mode for the profile: stop after inactivity, stop after screen off, enable on unlock, and manual on and off.
+- Two profiles, independent: the main one and the work one, each with its own apps, rules and stop method. One daemon serves both.
+- Quiet Mode for the work profile: stop after inactivity, stop after screen off, enable on unlock, and manual on and off.
 - WebUI in English and Russian, following the system language. Material 3 Expressive, light, dark and system themes, local assets only.
 
 ## Stop methods
@@ -53,7 +54,7 @@ Each rule set (global, app, profile) allows one active stop rule: after exit or 
 
 ## Installation
 
-Requirements: Android 12–16, arm64, an existing managed work profile, and a KernelSU-compatible root manager (KernelSU, OriginSU, KazeSU). 32-bit builds are not provided.
+Requirements: Android 12–16, arm64, and a KernelSU-compatible root manager (KernelSU, OriginSU, KazeSU). The main profile works on its own; Quiet Mode needs an existing managed work profile. 32-bit builds are not provided.
 
 1. Download `wpctl-1.0.0.zip`.
 2. Install the ZIP in the root manager. KazeSU accepts the KernelSU format.
@@ -63,8 +64,8 @@ Requirements: Android 12–16, arm64, an existing managed work profile, and a Ke
 ## Usage
 
 - Apps: global rules and the managed list. Edit opens the picker for adding and removing, with search by name or package, icons and multiple selection. The list is preloaded, so the sheet opens without waiting.
-- Profile: Quiet Mode state, manual on and off, inactivity and screen rules, auto-restore.
-- Settings: theme, global automation switch, profile selection, backup as JSON (export and import), daemon state, diagnostics, log, recovery.
+- Profile: for the work profile, Quiet Mode state, manual on and off, inactivity and screen rules, auto-restore; for the main profile the tab explains that profile rules are unavailable.
+- Settings: theme, global automation switch, profile selection (main or work), backup as JSON (export and import), daemon state, diagnostics, log, recovery.
 
 Delays take a number and a unit (seconds, minutes, hours). Zero means immediately. The interface follows the system language. To force one, run `/data/adb/modules/wpctl/bin/wpctl cfg lang=en`.
 
@@ -160,21 +161,23 @@ On the Android 16 emulator:
 - emulator reboot: the system drops suspension, and `service.sh` makes the daemon restore it from the module mark;
 - profile on after Quiet Mode: `pm suspend` is not applied to a stopped profile; after the profile starts, the daemon freezes marked apps again;
 - automatic scenario: screen off → Quiet Mode → screen on and unlock → profile on, app unfrozen;
-- `uninstall.sh` unfreezes apps and removes `/data/adb/wpctl`; `restore.sh` unfreezes without the daemon.
+- `uninstall.sh` unfreezes apps in both profiles and removes `/data/adb/wpctl`; `restore.sh` unfreezes without the daemon.
 
 </details>
 
 ## Known limitations
 
 - Timers use `timerfd(CLOCK_BOOTTIME_ALARM)`, so the kernel wakes the device at the deadline during deep sleep. If a firmware restricts alarm timers or kills processes aggressively, a timer can fire late, on wake. This was not tested on battery in deep sleep.
-- Only Android 16 on arm64 and the Android 16 emulator were tested. Android 12–15, 32-bit ABIs and unusual firmware are untested.
+- Tested on Android 16 (SDK 36) on arm64, on the emulator and on a physical Nothing A001. Android 12–15, 32-bit ABIs and unusual firmware are untested.
+- The main profile is new in this version and was not run on a device: only the work profile was tested end to end.
+- The launcher and the keyboard of the main profile are not offered in the picker: disabling them leaves the device impossible to unlock.
 - Quiet Mode on Android 12–15 uses transaction codes from the matching AIDL branches; on a device only SDK 36 was checked.
 - Apps with a separate profile password can ask for confirmation when the profile is turned on. That is system behavior and is not bypassed.
 - Icons and labels are read through `app_process` (hidden API). An app whose icon cannot be resolved shows a letter.
 - Some system apps and apps with special roles can handle suspension poorly. The module leaves apps that are already suspended or disabled by the user alone.
 - Disable hides the icon in most launchers. That is a launcher limitation. A colored icon under a full block needs Zygisk or a launcher modification.
 - The WebUI uses the fixed path `/data/adb/modules/wpctl/bin/wpctl`; renaming the module folder is not supported.
-- Daemon autostart after a real phone reboot was not tested: `service.sh` was started by hand, and the emulator has no KernelSU to run module scripts.
+- Daemon autostart after a real reboot is tested on a KernelSU device: `service.sh` started it, and when `dumpsys user` was not ready yet at boot the daemon retried by itself and found both profiles 5 s later.
 - There is no automatic restart if the daemon dies, only a reboot, the action button or `wpctl start`. State stays consistent.
 - Android does not keep suspensions across reboots. Frozen apps are frozen again when the daemon starts; if the module is disabled, they stay unfrozen after a reboot.
 
@@ -190,7 +193,7 @@ su
 sh /data/adb/modules/wpctl/restore.sh
 ```
 
-`restore-all` unfreezes only apps marked by the module and turns the profile on if the module turned it off. If the module folder is already gone, unfreeze by hand:
+`restore-all` unfreezes only apps marked by the module, in both profiles, and turns the work profile on if the module turned it off. If the module folder is already gone, unfreeze by hand:
 
 ```sh
 su
@@ -200,4 +203,4 @@ pm unsuspend --user 14 <package>
 
 ## Removal
 
-The manager runs `uninstall.sh`: the daemon stops, apps are unfrozen, Quiet Mode is turned back on, `/data/adb/wpctl` is removed. Settings survive module updates because they live outside the module folder.
+The manager runs `uninstall.sh`: the daemon stops, apps of both profiles are unfrozen, Quiet Mode is turned back on, `/data/adb/wpctl` is removed. Settings survive module updates because they live outside the module folder.

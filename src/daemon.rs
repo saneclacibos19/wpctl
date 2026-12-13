@@ -3,19 +3,47 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
 use crate::actions::{self, Why};
-use crate::config::Config;
+use crate::config::{Config, MAIN, WORK};
 use crate::sys;
 use crate::util::{self, Paths};
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    Main,
+    Work,
+}
+
+impl Role {
+    const ALL: [Role; 2] = [Role::Main, Role::Work];
+
+    fn name(self) -> &'static str {
+        if self == Role::Work {
+            WORK
+        } else {
+            MAIN
+        }
+    }
+}
+
+fn idx(role: Role) -> usize {
+    if role == Role::Work {
+        1
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
 enum Kind {
-    Freeze(String),
-    AppScreen(String),
+    Freeze(Role, String),
+    AppScreen(Role, String),
     ProfileScreen,
     ProfileInactive,
     Reapply,
     LogcatRestart,
     StartupRetry,
+    /// Вторая попытка выключить профиль, если первая не удалась.
+    QuietRetry,
 }
 
 struct Timer {
@@ -23,16 +51,36 @@ struct Timer {
     kind: Kind,
 }
 
+/// Независимое состояние одного профиля.
+struct PState {
+    user: i32,
+    quiet: bool,
+    running: bool,
+    last: Option<(u64, String, String)>,
+    prev: Option<(u64, String, String)>,
+}
+
+impl PState {
+    fn new(role: Role, users: &[sys::User]) -> PState {
+        let u = sys::resolve(role.name(), users);
+        PState {
+            user: u.as_ref().map(|u| u.id).unwrap_or(-1),
+            quiet: u.as_ref().map(|u| u.quiet).unwrap_or(false),
+            running: u.as_ref().map(|u| u.running).unwrap_or(false),
+            last: None,
+            prev: None,
+        }
+    }
+}
+
 struct Daemon {
     p: Paths,
     cfg: Config,
-    user: i32,
+    st: [PState; 2],
     screen_on: bool,
+    /// Видели ли настоящее событие экрана: стартовое значение из dumpsys может быть неверным.
+    screen_known: bool,
     keyguard: bool,
-    quiet: bool,
-    running: bool,
-    last_resumed: Option<(u64, String, String)>,
-    prev_resumed: Option<(u64, String, String)>,
     timers: Vec<Timer>,
     tfd: i32,
     sfd: i32,
@@ -111,28 +159,19 @@ impl Daemon {
     fn init(p: &Paths) -> Result<Daemon, String> {
         p.ensure()?;
         write_pid(p)?;
-        let (cfg, err) = Config::load(&p.config()).map_err(|e| e)?;
+        let (cfg, err) = Config::load(&p.config())?;
         if let Some(e) = err {
             util::log(p, &format!("конфигурация: {}", e));
         }
-        let (user, quiet, running) = match sys::find_profile(cfg.profile_user) {
-            Ok(u) => (u.id, u.quiet, u.running),
-            Err(e) => {
-                util::log(p, &format!("профиль: {}", e));
-                (-1, false, false)
-            }
-        };
+        let users = sys::users().unwrap_or_default();
         let (screen_on, keyguard) = sys::screen_keyguard().unwrap_or((true, false));
         let mut d = Daemon {
             p: p.clone(),
             cfg,
-            user,
+            st: [PState::new(Role::Main, &users), PState::new(Role::Work, &users)],
             screen_on,
+            screen_known: false,
             keyguard,
-            quiet,
-            running,
-            last_resumed: None,
-            prev_resumed: None,
             timers: Vec::new(),
             tfd: -1,
             sfd: -1,
@@ -140,26 +179,16 @@ impl Daemon {
             pending: String::new(),
             reapply_left: 0,
         };
-        if d.user > 0 {
-            if d.cfg.profile_user == 0 {
-                d.cfg.profile_user = d.user;
-                if let Ok(_l) = util::ConfigLock::take(p) {
-                    if let Ok(mut c) = Config::load_required(&p.config()) {
-                        if c.profile_user == 0 {
-                            c.profile_user = d.user;
-                            let _ = c.save(&p.config());
-                        }
-                    }
-                }
+        for role in Role::ALL {
+            let user = d.st[idx(role)].user;
+            if user >= 0 {
+                actions::reconcile(&d.p, role.name(), user);
             }
-            actions::reconcile(p, d.user);
         }
         d.reload();
-        if d.user > 0 {
-            if let Some((u, token, pkg)) = sys::top_activity() {
-                if u == d.user {
-                    d.last_resumed = Some((token, String::new(), pkg));
-                }
+        if let Some((u, token, pkg)) = sys::top_activity() {
+            if let Some(role) = d.role_of_user(u) {
+                d.st[idx(role)].last = Some((token, String::new(), pkg));
             }
         }
         d.setup_signals()?;
@@ -171,12 +200,15 @@ impl Daemon {
             return Err(format!("timerfd: {}", std::io::Error::last_os_error()));
         }
         d.spawn_logcat();
-        if d.user < 0 || d.logcat.is_none() {
+        if d.retry_needed() || d.logcat.is_none() {
             d.add(Kind::StartupRetry, 5);
         }
         util::log(
             p,
-            &format!("демон запущен: user={} screen={} keyguard={}", d.user, screen_on, keyguard),
+            &format!(
+                "демон запущен: main={} work={} screen={} keyguard={}",
+                d.st[0].user, d.st[1].user, screen_on, keyguard
+            ),
         );
         if d.screen_on {
             if !d.keyguard {
@@ -189,6 +221,10 @@ impl Daemon {
         Ok(d)
     }
 
+    fn role_of_user(&self, user: i32) -> Option<Role> {
+        Role::ALL.iter().copied().find(|r| self.st[idx(*r)].user == user)
+    }
+
     fn reload(&mut self) {
         if let Ok((c, err)) = Config::load(&self.p.config()) {
             if let Some(e) = err {
@@ -198,67 +234,138 @@ impl Daemon {
         }
     }
 
-    fn refresh_profile(&mut self) {
-        if self.user < 0 {
-            return;
-        }
-        if let Ok(u) = sys::find_profile(self.user) {
-            let q = u.quiet;
-            if self.cfg.quiet_owned && !q {
-                self.cfg.quiet_owned = false;
-                if let Ok(_l) = util::ConfigLock::take(&self.p) {
-                    if let Ok(mut c) = Config::load_required(&self.p.config()) {
-                        if c.quiet_owned {
-                            c.quiet_owned = false;
-                            let _ = c.save(&self.p.config());
-                        }
-                    }
+    fn clear_quiet_owned(&mut self, role: Role) {
+        self.cfg.block_mut(role.name()).quiet_owned = false;
+        if let Ok(_l) = util::ConfigLock::take(&self.p) {
+            if let Ok(mut c) = Config::load_required(&self.p.config()) {
+                if c.block(role.name()).quiet_owned {
+                    c.block_mut(role.name()).quiet_owned = false;
+                    let _ = c.save(&self.p.config());
                 }
             }
-            let was_quiet = self.quiet;
-            self.quiet = q;
-            self.running = u.running;
-            if was_quiet && !q {
-                self.schedule_reapply();
+        }
+    }
+
+    /// Список пользователей читается один раз на событие: каждый вызов — отдельный
+    /// процесс dumpsys, а событий экрана за день много.
+    fn refresh_all(&mut self) {
+        if let Ok(users) = sys::users() {
+            for role in Role::ALL {
+                self.refresh_profile(role, &users);
             }
+        }
+    }
+
+    fn refresh(&mut self, role: Role) {
+        if let Ok(users) = sys::users() {
+            self.refresh_profile(role, &users);
+        }
+    }
+
+    /// Нужно ли ещё ждать пропавший профиль: он выбран или в нём есть приложения.
+    fn retry_needed(&self) -> bool {
+        Role::ALL.iter().any(|r| {
+            let i = idx(*r);
+            self.st[i].user < 0
+                && (self.cfg.selected == r.name() || !self.cfg.block(r.name()).apps.is_empty())
+        })
+    }
+
+    fn refresh_profile(&mut self, role: Role, users: &[sys::User]) {
+        let i = idx(role);
+        let user = self.st[i].user;
+        if user < 0 {
+            return;
+        }
+        let Some(u) = users.iter().find(|u| u.id == user) else {
+            // Профиль удалили: ждём, пока появится новый, и не трогаем старые отметки.
+            self.st[i].user = -1;
+            self.st[i].quiet = false;
+            self.st[i].running = false;
+            self.st[i].last = None;
+            self.st[i].prev = None;
+            if self.retry_needed() {
+                self.add(Kind::StartupRetry, 30);
+            }
+            util::log(&self.p, &format!("профиль {} больше не найден", role.name()));
+            return;
+        };
+        let was = self.st[i].quiet;
+        self.st[i].quiet = u.quiet;
+        self.st[i].running = u.running;
+        if u.quiet {
+            self.clear_warning();
+        }
+        if self.cfg.block(role.name()).quiet_owned && !u.quiet {
+            self.clear_quiet_owned(role);
+        }
+        if was && !u.quiet {
+            self.schedule_reapply();
         }
     }
 
     fn schedule_reapply(&mut self) {
         self.reapply_left = 3;
         self.add(Kind::Reapply, 3);
-        if self.cfg.verbose {
-            util::log(&self.p, "заморозка: проверка после включения профиля");
+    }
+
+    fn add(&mut self, kind: Kind, delay: u64) {
+        self.timers.retain(|t| t.kind != kind);
+        let at = util::now_boot_ns().saturating_add(delay.saturating_mul(1_000_000_000));
+        self.timers.push(Timer { at, kind });
+    }
+
+    fn cancel(&mut self, kind: &Kind) {
+        self.timers.retain(|t| &t.kind != kind);
+    }
+
+    fn cancel_all(&mut self) {
+        self.timers.retain(|t| t.kind == Kind::LogcatRestart);
+    }
+
+    fn cancel_pkg(&mut self, role: Role, pkg: &str) {
+        self.timers.retain(|t| {
+            !matches!(&t.kind, Kind::Freeze(r, p) | Kind::AppScreen(r, p) if *r == role && p == pkg)
+        });
+    }
+
+    /// Модуль выключен в менеджере: вернуть приложения, которые держал модуль.
+    fn unwind(&mut self) {
+        util::log(&self.p, "модуль выключен: возвращаю состояние приложений");
+        for role in Role::ALL {
+            let user = self.st[idx(role)].user;
+            if user >= 0 {
+                let _ = actions::restore_all(&self.p, role.name(), user);
+            }
         }
     }
 
-    fn reapply_frozen(&mut self) {
-        self.reload();
-        if self.user < 0 || self.quiet || !self.running {
-            return;
+    /// Перечитанный logcat не повторяет пропущенные события: состояние берём у системы.
+    fn resync(&mut self) {
+        let (was_on, was_locked) = (self.screen_on, self.keyguard);
+        if let Ok((on, locked)) = sys::screen_keyguard() {
+            self.screen_on = on;
+            self.keyguard = locked;
+            self.screen_known = true;
         }
-        let pkgs: Vec<(String, crate::config::Mode)> = self
-            .cfg
-            .apps
-            .iter()
-            .filter(|(p, a)| a.frozen && a.applied.unwrap_or(crate::config::Mode::Suspend).persistent() && !self.cfg.unfreeze_for(p))
-            .map(|(p, a)| (p.clone(), a.applied.unwrap_or(crate::config::Mode::Suspend)))
-            .collect();
-        for (pkg, mode) in pkgs {
-            let ok = match mode {
-                crate::config::Mode::Disable => match sys::is_disabled(self.user, &pkg) {
-                    Ok(false) => sys::disable(self.user, &pkg).is_ok(),
-                    _ => false,
-                },
-                _ => match sys::is_suspended(self.user, &pkg) {
-                    Ok(false) => sys::suspend(self.user, &pkg).is_ok(),
-                    _ => false,
-                },
-            };
-            if ok {
-                let _ = sys::force_stop(self.user, &pkg);
-                util::log(&self.p, &format!("заморозка восстановлена: {}", pkg));
+        self.refresh_all();
+        if !self.screen_on {
+            if was_on {
+                self.schedule_screen_rules();
             }
+        } else if was_locked && !self.keyguard {
+            self.unlock_actions();
+        }
+    }
+
+    fn arm(&self) {
+        let mut its: libc::itimerspec = unsafe { std::mem::zeroed() };
+        if let Some(t) = self.timers.iter().min_by_key(|t| t.at) {
+            its.it_value.tv_sec = (t.at / 1_000_000_000) as i64;
+            its.it_value.tv_nsec = (t.at % 1_000_000_000) as i64;
+        }
+        unsafe {
+            libc::timerfd_settime(self.tfd, libc::TFD_TIMER_ABSTIME, &its, std::ptr::null_mut());
         }
     }
 
@@ -281,92 +388,57 @@ impl Daemon {
         Ok(())
     }
 
-    fn spawn_logcat(&mut self) {
-        let mut cmd = Command::new("/system/bin/logcat");
-        cmd.args(["-b", "events", "-v", "brief", "-T", "1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        unsafe {
-            // Демона могут убить без штатного выхода; SIGPIPE в Rust игнорируется и наследуется,
-            // поэтому без PDEATHSIG logcat остаётся сиротой.
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
-        match cmd.spawn() {
-            Ok(c) => self.logcat = Some(c),
-            Err(e) => {
-                util::log(&self.p, &format!("logcat: {}", e));
-                self.add(Kind::StartupRetry, 30);
-            }
-        }
-    }
-
-    fn logcat_fd(&self) -> i32 {
-        self.logcat.as_ref().and_then(|c| c.stdout.as_ref()).map(|s| s.as_raw_fd()).unwrap_or(-1)
-    }
-
-    fn add(&mut self, kind: Kind, delay: u64) {
-        self.timers.retain(|t| t.kind != kind);
-        let at = util::now_boot_ns().saturating_add(delay.saturating_mul(1_000_000_000));
-        self.timers.push(Timer { at, kind });
-    }
-
-    fn cancel(&mut self, kind: &Kind) {
-        self.timers.retain(|t| &t.kind != kind);
-    }
-
-    fn cancel_all(&mut self) {
-        self.timers.retain(|t| t.kind == Kind::LogcatRestart);
-    }
-
-    fn cancel_pkg(&mut self, pkg: &str) {
-        self.timers
-            .retain(|t| !matches!(&t.kind, Kind::Freeze(p) | Kind::AppScreen(p) if p == pkg));
-    }
-
-    fn arm(&self) {
-        let mut its: libc::itimerspec = unsafe { std::mem::zeroed() };
-        if let Some(t) = self.timers.iter().min_by_key(|t| t.at) {
-            its.it_value.tv_sec = (t.at / 1_000_000_000) as i64;
-            its.it_value.tv_nsec = (t.at % 1_000_000_000) as i64;
-        }
-        unsafe {
-            libc::timerfd_settime(self.tfd, libc::TFD_TIMER_ABSTIME, &its, std::ptr::null_mut());
-        }
-    }
-
     fn schedule_idle_from_now(&mut self) {
-        if !self.cfg.enabled || self.quiet || !self.running {
+        let i = idx(Role::Work);
+        if !self.cfg.enabled || self.st[i].quiet || !self.st[i].running {
             return;
         }
-        if !self.cfg.profile.inactive.on {
+        let (on, delay) = (self.cfg.block(WORK).profile.inactive.on, self.cfg.block(WORK).profile.inactive.delay);
+        if !on {
             return;
         }
-        if self.last_resumed.is_some() {
+        if self.st[i].last.is_some() {
             return;
         }
-        self.add(Kind::ProfileInactive, self.cfg.profile.inactive.delay);
+        self.add(Kind::ProfileInactive, delay);
     }
 
     fn schedule_screen_rules(&mut self) {
-        if !self.cfg.enabled || self.quiet {
+        if !self.cfg.enabled {
             return;
         }
-        if self.cfg.profile.screen.on {
-            self.add(Kind::ProfileScreen, self.cfg.profile.screen.delay);
-        }
-        let pkgs: Vec<String> = self.cfg.apps.keys().cloned().collect();
-        for pkg in pkgs {
-            if let Some(d) = self.cfg.screen_rule(&pkg) {
-                self.add(Kind::AppScreen(pkg), d);
+        let mut profile_after: Option<u64> = None;
+        let mut app_rules: Vec<(Role, String, u64)> = Vec::new();
+        for role in Role::ALL {
+            let i = idx(role);
+            if self.st[i].user < 0 || self.st[i].quiet {
+                continue;
             }
+            let b = self.cfg.block(role.name());
+            if role == Role::Work && b.profile.screen.on {
+                profile_after = Some(b.profile.screen.delay);
+            }
+            for pkg in b.apps.keys() {
+                if let Some(d) = self.cfg.screen_rule(role.name(), pkg) {
+                    app_rules.push((role, pkg.clone(), d));
+                }
+            }
+        }
+        if let Some(d) = profile_after {
+            self.add(Kind::ProfileScreen, d);
+        }
+        for (role, pkg, d) in app_rules {
+            self.add(Kind::AppScreen(role, pkg), d);
         }
     }
 
     fn loop_(&mut self) {
         loop {
+            // Модуль выключили в менеджере: снять всё, что модуль изменил, и выйти.
+            if self.p.root.join("disable").exists() {
+                self.unwind();
+                return;
+            }
             let mut fds = [
                 libc::pollfd { fd: self.logcat_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.tfd, events: libc::POLLIN, revents: 0 },
@@ -409,17 +481,27 @@ impl Daemon {
             libc::SIGHUP => {
                 self.reload();
                 self.cancel_all();
-                if self.user < 0 || (self.cfg.profile_user > 0 && self.cfg.profile_user != self.user) {
-                    if let Ok(u) = sys::find_profile(self.cfg.profile_user) {
-                        self.user = u.id;
-                        self.quiet = u.quiet;
-                        self.running = u.running;
-                        self.last_resumed = None;
-                        self.prev_resumed = None;
-                        actions::reconcile(&self.p, self.user);
+                let users = sys::users().unwrap_or_default();
+                for role in Role::ALL {
+                    let i = idx(role);
+                    let fresh = sys::resolve(role.name(), &users);
+                    let nid = fresh.as_ref().map(|u| u.id).unwrap_or(-1);
+                    if self.st[i].user != nid {
+                        self.st[i].user = nid;
+                        self.st[i].quiet = fresh.as_ref().map(|u| u.quiet).unwrap_or(false);
+                        self.st[i].running = fresh.as_ref().map(|u| u.running).unwrap_or(false);
+                        self.st[i].last = None;
+                        self.st[i].prev = None;
+                        if nid >= 0 {
+                            actions::reconcile(&self.p, role.name(), nid);
+                        }
                     }
                 }
-                self.refresh_profile();
+                self.refresh_all();
+                if self.retry_needed() {
+                    // Рабочий профиль могут удалить и создать заново: ждём его появления.
+                    self.add(Kind::StartupRetry, 30);
+                }
                 if self.screen_on {
                     self.schedule_idle_from_now();
                 } else {
@@ -473,6 +555,32 @@ impl Daemon {
         }
     }
 
+    fn spawn_logcat(&mut self) {
+        let mut cmd = Command::new("/system/bin/logcat");
+        cmd.args(["-b", "events", "-v", "brief", "-T", "1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            // Демона могут убить без штатного выхода; SIGPIPE в Rust игнорируется и наследуется,
+            // поэтому без PDEATHSIG logcat остаётся сиротой.
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        match cmd.spawn() {
+            Ok(c) => self.logcat = Some(c),
+            Err(e) => {
+                util::log(&self.p, &format!("logcat: {}", e));
+                self.add(Kind::StartupRetry, 30);
+            }
+        }
+    }
+
+    fn logcat_fd(&self) -> i32 {
+        self.logcat.as_ref().and_then(|c| c.stdout.as_ref()).map(|s| s.as_raw_fd()).unwrap_or(-1)
+    }
+
     fn handle_line(&mut self, line: &str) {
         match parse_line(line) {
             Some(Ev::Screen(on)) => self.handle_screen(on),
@@ -484,30 +592,34 @@ impl Daemon {
     }
 
     fn handle_screen(&mut self, on: bool) {
-        if on == self.screen_on {
+        // Первое событие применяем всегда: стартовое значение из dumpsys бывает неверным.
+        if on == self.screen_on && self.screen_known {
             return;
         }
         self.screen_on = on;
+        self.screen_known = true;
         if self.cfg.verbose {
             util::log(&self.p, if on { "экран включён" } else { "экран выключен" });
         }
         if on {
             self.cancel_screen_timers();
-            if !self.keyguard {
+            if self.keyguard {
+                self.refresh_all();
+            } else {
+                // unlock_actions сам обновляет состояние обоих профилей.
                 self.unlock_actions();
             }
-            self.refresh_profile();
             self.schedule_idle_from_now();
         } else {
             self.cancel(&Kind::ProfileInactive);
             self.cancel_screen_timers();
-            self.refresh_profile();
+            self.refresh_all();
             self.schedule_screen_rules();
         }
     }
 
     fn cancel_screen_timers(&mut self) {
-        self.timers.retain(|t| !matches!(t.kind, Kind::AppScreen(_) | Kind::ProfileScreen));
+        self.timers.retain(|t| !matches!(t.kind, Kind::AppScreen(_, _) | Kind::ProfileScreen));
     }
 
     fn handle_keyguard(&mut self, showing: bool, occluded: bool) {
@@ -529,93 +641,112 @@ impl Daemon {
     }
 
     fn handle_resume(&mut self, user: i32, token: u64, component: &str) {
-        if user != self.user {
-            return;
-        }
+        let Some(role) = self.role_of_user(user) else { return };
+        let i = idx(role);
         let pkg = component.split('/').next().unwrap_or("").to_string();
         if pkg.is_empty() {
             return;
         }
-        self.running = true;
-        self.prev_resumed = self.last_resumed.take();
-        self.last_resumed = Some((token, component.to_string(), pkg.clone()));
-        self.cancel_pkg(&pkg);
-        self.cancel(&Kind::ProfileInactive);
-        if self.cfg.verbose {
-            util::log(&self.p, &format!("на переднем плане: {}", pkg));
+        self.st[i].running = true;
+        self.st[i].prev = self.st[i].last.take();
+        self.st[i].last = Some((token, component.to_string(), pkg.clone()));
+        self.cancel_pkg(role, &pkg);
+        if role == Role::Work {
+            self.cancel(&Kind::ProfileInactive);
         }
-        if self.quiet {
-            self.refresh_profile();
+        if self.cfg.verbose {
+            util::log(&self.p, &format!("на переднем плане: {} (u{})", pkg, user));
+        }
+        if self.st[i].quiet {
+            self.refresh(role);
         }
     }
 
     fn handle_stop(&mut self, user: i32, token: u64, component: &str) {
-        if user != self.user {
-            return;
-        }
+        let Some(role) = self.role_of_user(user) else { return };
+        let i = idx(role);
         let pkg = component.split('/').next().unwrap_or("").to_string();
         // Порядок событий не гарантирован: resume другой Activity может прийти раньше stop текущей,
         // поэтому годится и последняя, и предыдущая активная Activity.
-        let last = self.last_resumed.take();
+        let last = self.st[i].last.take();
         let active = matches(&last, token, component);
         if !active {
-            self.last_resumed = last;
+            self.st[i].last = last;
         }
-        let in_front = self.last_resumed.as_ref().map(|(_, _, p)| p == &pkg).unwrap_or(false);
-        let prev = matches(&self.prev_resumed, token, component);
+        let in_front = self.st[i].last.as_ref().map(|(_, _, p)| p == &pkg).unwrap_or(false);
+        let prev = matches(&self.st[i].prev, token, component);
         if prev {
-            self.prev_resumed = None;
+            self.st[i].prev = None;
         }
         if !(active || (prev && !in_front)) {
             return;
         }
-        if !self.screen_on || self.quiet || !self.cfg.enabled {
+        if !self.screen_on || self.st[i].quiet || !self.cfg.enabled {
             return;
         }
         if self.cfg.verbose {
-            util::log(&self.p, &format!("приложение ушло в фон: {}", pkg));
+            util::log(&self.p, &format!("приложение ушло в фон: {} (u{})", pkg, user));
         }
-        if let Some(d) = self.cfg.exit_rule(&pkg) {
-            self.add(Kind::Freeze(pkg.clone()), d);
+        if let Some(d) = self.cfg.exit_rule(role.name(), &pkg) {
+            self.add(Kind::Freeze(role, pkg.clone()), d);
         }
-        if self.cfg.profile.inactive.on {
-            self.add(Kind::ProfileInactive, self.cfg.profile.inactive.delay);
+        if role == Role::Work {
+            let (on, delay) = (self.cfg.block(WORK).profile.inactive.on, self.cfg.block(WORK).profile.inactive.delay);
+            if on {
+                self.add(Kind::ProfileInactive, delay);
+            }
         }
     }
 
     fn unlock_actions(&mut self) {
-        if self.user < 0 {
-            return;
-        }
-        self.refresh_profile();
-        if self.cfg.enabled && self.cfg.profile.auto_restore && self.quiet && self.cfg.quiet_owned {
-            match actions::set_quiet(&self.p, self.user, false, false) {
-                Ok(_) => {
-                    self.quiet = false;
-                    self.cfg.quiet_owned = false;
-                    util::log(&self.p, "профиль включён при разблокировке");
+        self.refresh_all();
+        let wi = idx(Role::Work);
+        if self.cfg.enabled && self.cfg.block(WORK).profile.auto_restore && self.st[wi].quiet && self.cfg.block(WORK).quiet_owned {
+            let user = self.st[wi].user;
+            if user >= 0 {
+                match actions::set_quiet(&self.p, WORK, user, false, false) {
+                    Ok(_) => {
+                        self.st[wi].quiet = false;
+                        self.cfg.block_mut(WORK).quiet_owned = false;
+                        util::log(&self.p, "профиль включён при разблокировке");
+                    }
+                    Err(e) => util::log(&self.p, &format!("профиль не включён: {}", e)),
                 }
-                Err(e) => util::log(&self.p, &format!("профиль не включён: {}", e)),
             }
         }
         if self.cfg.enabled {
-            let pkgs: Vec<String> = self
-                .cfg
-                .apps
-                .iter()
-                .filter(|(p, a)| a.frozen && self.cfg.unfreeze_for(p))
-                .map(|(p, _)| p.clone())
-                .collect();
-            for pkg in pkgs {
-                match actions::unfreeze(&self.p, self.user, &pkg) {
-                    Ok(true) => util::log(&self.p, &format!("разморожен при разблокировке: {}", pkg)),
-                    Err(e) => util::log(&self.p, &format!("unfreeze {}: {}", pkg, e)),
-                    _ => {}
+            for role in Role::ALL {
+                let i = idx(role);
+                let user = self.st[i].user;
+                // Профиль выключен: приложения в нём всё равно не работают, трогать их незачем.
+                if user < 0 || self.st[i].quiet {
+                    continue;
+                }
+                let pkgs: Vec<String> = self
+                    .cfg
+                    .block(role.name())
+                    .apps
+                    .iter()
+                    .filter(|(p, a)| a.frozen && self.cfg.unfreeze_for(role.name(), p))
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                if pkgs.is_empty() {
+                    continue;
+                }
+                let r = actions::unfreeze_many(&self.p, role.name(), user, &pkgs);
+                if let Some(e) = r.error {
+                    util::log(&self.p, &format!("разморозка: {}", e));
+                }
+                for pkg in &r.done {
+                    util::log(&self.p, &format!("разморожен при разблокировке: {}", pkg));
+                }
+                for (pkg, e) in &r.failed {
+                    util::log(&self.p, &format!("unfreeze {}: {}", pkg, e));
                 }
             }
         }
         self.reload();
-        if !self.quiet && self.running {
+        if !self.st[wi].quiet && self.st[wi].running {
             self.schedule_reapply();
         }
         if self.screen_on {
@@ -623,20 +754,87 @@ impl Daemon {
         }
     }
 
-    fn enable_quiet(&mut self) {
-        if self.user < 0 || self.quiet {
+    /// Профиль всё ещё нужно выключать: правило включено и экран в нужном состоянии.
+    fn profile_should_stop(&self) -> bool {
+        let i = idx(Role::Work);
+        if !self.cfg.enabled || self.st[i].quiet || self.st[i].user < 0 {
+            return false;
+        }
+        let b = self.cfg.block(WORK);
+        if self.screen_on {
+            b.profile.inactive.on
+        } else {
+            b.profile.screen.on
+        }
+    }
+
+    /// Ошибку автоматики человек не увидит в журнале, поэтому она идёт ещё и в интерфейс.
+    fn warn(&self, msg: &str) {
+        util::log(&self.p, msg);
+        let _ = util::write_atomic(&self.p.warning(), msg.as_bytes());
+    }
+
+    fn clear_warning(&self) {
+        let _ = std::fs::remove_file(self.p.warning());
+    }
+
+    fn enable_quiet(&mut self, retry: bool) {
+        let i = idx(Role::Work);
+        let user = self.st[i].user;
+        if user < 0 || self.st[i].quiet {
             return;
         }
-        match actions::set_quiet(&self.p, self.user, true, true) {
+        match actions::set_quiet(&self.p, WORK, user, true, true) {
             Ok(_) => {
-                self.quiet = true;
-                self.cfg.quiet_owned = true;
+                self.st[i].quiet = true;
+                self.cfg.block_mut(WORK).quiet_owned = true;
                 self.cancel_all();
+                self.clear_warning();
                 if self.cfg.verbose {
                     util::log(&self.p, "профиль выключен автоматически");
                 }
             }
-            Err(e) => util::log(&self.p, &format!("quiet: {}", e)),
+            Err(e) => {
+                util::log(&self.p, &format!("quiet: {}", e));
+                if retry {
+                    self.warn(&format!("Профиль не выключился: {}", e));
+                } else {
+                    self.add(Kind::QuietRetry, 5);
+                }
+            }
+        }
+    }
+
+    fn reapply_frozen(&mut self) {
+        self.reload();
+        let i = idx(Role::Work);
+        let user = self.st[i].user;
+        if user < 0 || self.st[i].quiet || !self.st[i].running {
+            return;
+        }
+        let pkgs: Vec<(String, crate::config::Mode)> = self
+            .cfg
+            .block(WORK)
+            .apps
+            .iter()
+            .filter(|(p, a)| a.frozen && a.applied.unwrap_or(crate::config::Mode::Suspend).persistent() && !self.cfg.unfreeze_for(WORK, p))
+            .map(|(p, a)| (p.clone(), a.applied.unwrap_or(crate::config::Mode::Suspend)))
+            .collect();
+        // Одно чтение состояния на всех, а не запрос на каждое приложение.
+        let names: Vec<String> = pkgs.iter().map(|(p, _)| p.clone()).collect();
+        let states = sys::app_states(user, &names).unwrap_or_default();
+        for (pkg, mode) in pkgs {
+            let st = states.get(&pkg);
+            let ok = match mode {
+                crate::config::Mode::Disable => {
+                    !st.map(|s| s.enabled >= 2).unwrap_or(false) && sys::disable_cmd(user, &pkg).is_ok()
+                }
+                _ => !st.map(|s| s.suspended).unwrap_or(false) && sys::suspend_cmd(user, &pkg).is_ok(),
+            };
+            if ok {
+                let _ = sys::force_stop(user, &pkg);
+                util::log(&self.p, &format!("заморозка восстановлена: {}", pkg));
+            }
         }
     }
 
@@ -653,38 +851,44 @@ impl Daemon {
         });
         due.sort_by_key(|t| t.at);
         let mut want_quiet = false;
-        let mut freezes: Vec<(String, Why)> = Vec::new();
+        let mut freezes: Vec<(Role, String, Why)> = Vec::new();
         let mut restart = false;
         for t in due {
             match t.kind {
                 Kind::ProfileScreen => {
-                    if self.cfg.enabled && self.cfg.profile.screen.on && !self.screen_on {
+                    if self.cfg.enabled && self.cfg.block(WORK).profile.screen.on && !self.screen_on {
                         want_quiet = true;
                     }
                 }
                 Kind::ProfileInactive => {
-                    if self.cfg.enabled && self.cfg.profile.inactive.on && self.screen_on {
+                    if self.cfg.enabled && self.cfg.block(WORK).profile.inactive.on && self.screen_on {
                         want_quiet = true;
                     }
                 }
-                Kind::Freeze(pkg) => {
-                    if self.cfg.enabled && !self.quiet && self.user > 0 {
-                        freezes.push((pkg, Why::Exit));
+                Kind::Freeze(role, pkg) => {
+                    let i = idx(role);
+                    if self.cfg.enabled && !self.st[i].quiet && self.st[i].user >= 0 {
+                        freezes.push((role, pkg, Why::Exit));
                     }
                 }
-                Kind::AppScreen(pkg) => {
-                    if self.cfg.enabled && !self.quiet && !self.screen_on && self.user > 0 {
-                        freezes.push((pkg, Why::Screen));
+                Kind::AppScreen(role, pkg) => {
+                    let i = idx(role);
+                    if self.cfg.enabled && !self.st[i].quiet && !self.screen_on && self.st[i].user >= 0 {
+                        freezes.push((role, pkg, Why::Screen));
                     }
                 }
                 Kind::Reapply => {
-                    self.refresh_profile();
+                    self.refresh(Role::Work);
+                    let wi = idx(Role::Work);
                     if self.cfg.verbose {
-                        util::log(&self.p, &format!("reapply quiet={} running={} left={}", self.quiet, self.running, self.reapply_left));
+                        util::log(
+                            &self.p,
+                            &format!("reapply quiet={} running={} left={}", self.st[wi].quiet, self.st[wi].running, self.reapply_left),
+                        );
                     }
-                    if self.quiet {
+                    if self.st[wi].quiet {
                         self.reapply_left = 0;
-                    } else if self.running {
+                    } else if self.st[wi].running {
                         self.reapply_frozen();
                         self.reapply_left = 0;
                     } else if self.reapply_left > 0 {
@@ -692,29 +896,33 @@ impl Daemon {
                         self.add(Kind::Reapply, 3);
                     }
                 }
+                Kind::QuietRetry => {
+                    if self.profile_should_stop() {
+                        self.enable_quiet(true);
+                    }
+                }
                 Kind::LogcatRestart => restart = true,
                 Kind::StartupRetry => {
-                    if self.user < 0 {
-                        if let Ok(u) = sys::find_profile(self.cfg.profile_user) {
-                            self.user = u.id;
-                            self.quiet = u.quiet;
-                            self.running = u.running;
-                            self.last_resumed = None;
-                            self.prev_resumed = None;
-                            actions::reconcile(&self.p, self.user);
-                            util::log(&self.p, &format!("профиль найден повторно: {}", self.user));
-                            self.refresh_profile();
-                            if self.screen_on {
-                                self.schedule_idle_from_now();
-                            } else {
-                                self.schedule_screen_rules();
-                            }
+                    let users = sys::users().unwrap_or_default();
+                    for role in Role::ALL {
+                        let i = idx(role);
+                        if self.st[i].user >= 0 {
+                            continue;
                         }
+                        let Some(u) = sys::resolve(role.name(), &users) else { continue };
+                        self.st[i].user = u.id;
+                        self.st[i].quiet = u.quiet;
+                        self.st[i].running = u.running;
+                        self.st[i].last = None;
+                        self.st[i].prev = None;
+                        actions::reconcile(&self.p, role.name(), u.id);
+                        util::log(&self.p, &format!("профиль найден: {} = {}", role.name(), u.id));
                     }
                     if self.logcat.is_none() {
                         self.spawn_logcat();
+                        self.resync();
                     }
-                    if self.user < 0 || self.logcat.is_none() {
+                    if self.retry_needed() || self.logcat.is_none() {
                         self.add(Kind::StartupRetry, 30);
                     }
                 }
@@ -722,23 +930,44 @@ impl Daemon {
         }
         if restart {
             self.spawn_logcat();
+            self.resync();
         }
         if want_quiet {
-            self.refresh_profile();
-            if !self.quiet {
-                self.enable_quiet();
+            self.refresh(Role::Work);
+            let wi = idx(Role::Work);
+            if !self.st[wi].quiet {
+                self.enable_quiet(false);
             }
         }
-        if !self.quiet {
-            for (pkg, why) in freezes {
-                if self.last_resumed.as_ref().map(|(_, _, p)| p == &pkg).unwrap_or(false) {
-                    continue;
-                }
-                match actions::freeze(&self.p, self.user, &pkg, why) {
-                    Ok(true) => util::log(&self.p, &format!("заморожен по таймеру: {}", pkg)),
-                    Err(e) => util::log(&self.p, &format!("freeze {}: {}", pkg, e)),
-                    _ => {}
-                }
+        for role in Role::ALL {
+            let i = idx(role);
+            if self.st[i].quiet || self.st[i].user < 0 {
+                continue;
+            }
+            // Приложение на переднем плане не морозим, только если экран включён:
+            // при выключенном экране впереди остаётся последнее приложение, и его морозить нужно.
+            let items: Vec<(String, Why)> = freezes
+                .iter()
+                .filter(|(r, _, _)| *r == role)
+                .filter(|(_, pkg, why)| {
+                    !(*why == Why::Exit
+                        && self.screen_on
+                        && self.st[i].last.as_ref().map(|(_, _, p)| p == pkg).unwrap_or(false))
+                })
+                .map(|(_, pkg, why)| (pkg.clone(), *why))
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let r = actions::freeze_many(&self.p, role.name(), self.st[i].user, &items);
+            if let Some(e) = r.error {
+                util::log(&self.p, &format!("заморозка: {}", e));
+            }
+            for pkg in &r.done {
+                util::log(&self.p, &format!("заморожен по таймеру: {} ({})", pkg, role.name()));
+            }
+            for (pkg, e) in &r.failed {
+                util::log(&self.p, &format!("freeze {}: {}", pkg, e));
             }
         }
         self.reload();
@@ -855,9 +1084,16 @@ mod tests {
     fn activity_match() {
         let e = Some((42u64, "com.a.b/.Main".to_string(), "com.a.b".to_string()));
         assert!(matches(&e, 42, "com.other/.X"));
-        assert!(!matches(&e, 43, "com.other/.X"));
+        assert!(!matches(&e, 43, "com.foo.bar/.X"));
         let no_token = Some((0u64, "com.a.b/.Main".to_string(), "com.a.b".to_string()));
         assert!(matches(&no_token, 7, "com.a.b/.Main"));
         assert!(!matches(&None, 1, "com.a.b/.Main"));
+    }
+
+    #[test]
+    fn roles_are_separate() {
+        assert_eq!(idx(Role::Main), 0);
+        assert_eq!(idx(Role::Work), 1);
+        assert_ne!(Role::Main.name(), Role::Work.name());
     }
 }

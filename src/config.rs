@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -7,7 +7,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 pub const MAX_DELAY: u64 = 30 * 24 * 3600;
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// Роли профилей. Файл настроек привязан к роли, а не к номеру пользователя.
+pub const MAIN: &str = "main";
+pub const WORK: &str = "work";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Rule {
@@ -111,20 +114,9 @@ impl App {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Config {
-    #[serde(default = "one")]
-    pub version: u32,
-    #[serde(default = "auto_theme")]
-    pub theme: String,
-    #[serde(default = "auto_theme")]
-    pub lang: String,
-    #[serde(default = "yes")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub verbose: bool,
-    #[serde(default)]
-    pub profile_user: i32,
+/// Независимые настройки одного профиля.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Block {
     #[serde(default)]
     pub global: Global,
     #[serde(default)]
@@ -135,8 +127,16 @@ pub struct Config {
     pub quiet_owned: bool,
 }
 
-fn one() -> u32 {
-    VERSION
+#[derive(Serialize, Clone, Debug)]
+pub struct Config {
+    pub version: u32,
+    pub theme: String,
+    pub lang: String,
+    pub enabled: bool,
+    pub verbose: bool,
+    /// Какая роль выбрана в интерфейсе; фактическая может откатиться на main, если роли нет.
+    pub selected: String,
+    pub profiles: BTreeMap<String, Block>,
 }
 
 fn auto_theme() -> String {
@@ -147,16 +147,88 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             version: VERSION,
-            theme: "auto".to_string(),
-            lang: "auto".to_string(),
+            theme: auto_theme(),
+            lang: auto_theme(),
             enabled: true,
             verbose: false,
-            profile_user: 0,
-            global: Global::default(),
-            profile: ProfileRules::default(),
-            apps: BTreeMap::new(),
-            quiet_owned: false,
+            selected: WORK.to_string(),
+            profiles: BTreeMap::from([(MAIN.to_string(), Block::default()), (WORK.to_string(), Block::default())]),
         }
+    }
+}
+
+/// Формат чтения: поддерживает v1 (один профиль) и v2 (блоки по ролям).
+#[derive(Deserialize, Default)]
+struct Raw {
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    verbose: Option<bool>,
+    #[serde(default)]
+    selected: Option<String>,
+    #[serde(default)]
+    profiles: Option<BTreeMap<String, Block>>,
+    // v1
+    #[serde(default)]
+    global: Option<Global>,
+    #[serde(default)]
+    profile: Option<ProfileRules>,
+    #[serde(default)]
+    apps: Option<BTreeMap<String, App>>,
+    #[serde(default)]
+    quiet_owned: Option<bool>,
+}
+
+impl From<Raw> for Config {
+    fn from(raw: Raw) -> Self {
+        let mut c = Config::default();
+        if let Some(v) = raw.theme {
+            c.theme = v;
+        }
+        if let Some(v) = raw.lang {
+            c.lang = v;
+        }
+        if let Some(v) = raw.enabled {
+            c.enabled = v;
+        }
+        if let Some(v) = raw.verbose {
+            c.verbose = v;
+        }
+        match raw.profiles {
+            Some(mut p) => {
+                p.entry(MAIN.to_string()).or_default();
+                p.entry(WORK.to_string()).or_default();
+                c.profiles = p;
+            }
+            None => {
+                // v1 знал только рабочий профиль: profile_user = 0 означал «выбрать автоматически».
+                let block = Block {
+                    global: raw.global.unwrap_or_default(),
+                    profile: raw.profile.unwrap_or_default(),
+                    apps: raw.apps.unwrap_or_default(),
+                    quiet_owned: raw.quiet_owned.unwrap_or(false),
+                };
+                c.profiles.insert(WORK.to_string(), block);
+                c.selected = WORK.to_string();
+            }
+        }
+        if let Some(s) = raw.selected {
+            if s == MAIN || s == WORK {
+                c.selected = s;
+            }
+        }
+        c.ensure_blocks();
+        c
+    }
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Config::from(Raw::deserialize(d)?))
     }
 }
 
@@ -180,6 +252,20 @@ fn valid_rule(r: &Rule) -> Result<(), String> {
 }
 
 impl Config {
+    pub fn block(&self, role: &str) -> &Block {
+        &self.profiles[role]
+    }
+
+    pub fn block_mut(&mut self, role: &str) -> &mut Block {
+        self.profiles.entry(role.to_string()).or_default()
+    }
+
+    pub fn ensure_blocks(&mut self) {
+        for role in [MAIN, WORK] {
+            self.profiles.entry(role.to_string()).or_default();
+        }
+    }
+
     pub fn check(&self) -> Result<(), String> {
         match self.theme.as_str() {
             "auto" | "light" | "dark" => {}
@@ -189,50 +275,60 @@ impl Config {
             "auto" | "ru" | "en" => {}
             _ => return Err(format!("неизвестный язык: {}", self.lang)),
         }
-        if self.profile_user < 0 {
-            return Err("некорректный профиль".into());
+        if self.selected != MAIN && self.selected != WORK {
+            return Err(format!("неизвестный профиль: {}", self.selected));
         }
-        valid_rule(&self.global.exit)?;
-        valid_rule(&self.global.screen)?;
-        valid_rule(&self.profile.inactive)?;
-        valid_rule(&self.profile.screen)?;
-        for (pkg, app) in &self.apps {
-            if !valid_pkg(pkg) {
-                return Err(format!("некорректный пакет: {}", pkg));
+        for (role, b) in &self.profiles {
+            if role != MAIN && role != WORK {
+                return Err(format!("неизвестный профиль: {}", role));
             }
-            valid_rule(&app.exit)?;
-            valid_rule(&app.screen)?;
+            valid_rule(&b.global.exit)?;
+            valid_rule(&b.global.screen)?;
+            valid_rule(&b.profile.inactive)?;
+            valid_rule(&b.profile.screen)?;
+            for (pkg, app) in &b.apps {
+                if !valid_pkg(pkg) {
+                    return Err(format!("некорректный пакет: {}", pkg));
+                }
+                valid_rule(&app.exit)?;
+                valid_rule(&app.screen)?;
+            }
         }
         Ok(())
     }
 
     fn normalize(&mut self) {
-        if self.global.exit.on && self.global.screen.on {
-            self.global.screen.on = false;
-        }
-        if self.profile.inactive.on && self.profile.screen.on {
-            self.profile.screen.on = false;
-        }
-        for app in self.apps.values_mut() {
-            if app.exit.on && app.screen.on {
-                app.screen.on = false;
+        self.ensure_blocks();
+        for b in self.profiles.values_mut() {
+            if b.global.exit.on && b.global.screen.on {
+                b.global.screen.on = false;
+            }
+            if b.profile.inactive.on && b.profile.screen.on {
+                b.profile.screen.on = false;
+            }
+            for app in b.apps.values_mut() {
+                if app.exit.on && app.screen.on {
+                    app.screen.on = false;
+                }
             }
         }
     }
 
-    pub fn effective_mode(&self, pkg: &str) -> Mode {
-        match self.apps.get(pkg) {
+    pub fn effective_mode(&self, role: &str, pkg: &str) -> Mode {
+        let b = self.block(role);
+        match b.apps.get(pkg) {
             Some(a) if a.custom => a.mode,
-            _ => self.global.mode,
+            _ => b.global.mode,
         }
     }
 
-    pub fn exit_rule(&self, pkg: &str) -> Option<u64> {
-        let a = self.apps.get(pkg)?;
+    pub fn exit_rule(&self, role: &str, pkg: &str) -> Option<u64> {
+        let b = self.block(role);
+        let a = b.apps.get(pkg)?;
         if !self.enabled || !a.auto {
             return None;
         }
-        let r = if a.custom { &a.exit } else { &self.global.exit };
+        let r = if a.custom { &a.exit } else { &b.global.exit };
         if r.on {
             Some(r.delay)
         } else {
@@ -240,12 +336,13 @@ impl Config {
         }
     }
 
-    pub fn screen_rule(&self, pkg: &str) -> Option<u64> {
-        let a = self.apps.get(pkg)?;
+    pub fn screen_rule(&self, role: &str, pkg: &str) -> Option<u64> {
+        let b = self.block(role);
+        let a = b.apps.get(pkg)?;
         if !self.enabled || !a.auto {
             return None;
         }
-        let r = if a.custom { &a.screen } else { &self.global.screen };
+        let r = if a.custom { &a.screen } else { &b.global.screen };
         if r.on {
             Some(r.delay)
         } else {
@@ -253,13 +350,14 @@ impl Config {
         }
     }
 
-    pub fn unfreeze_for(&self, pkg: &str) -> bool {
-        match self.apps.get(pkg) {
+    pub fn unfreeze_for(&self, role: &str, pkg: &str) -> bool {
+        let b = self.block(role);
+        match b.apps.get(pkg) {
             Some(a) => {
                 if a.custom {
                     a.unfreeze
                 } else {
-                    self.global.unfreeze
+                    b.global.unfreeze
                 }
             }
             None => false,
@@ -273,12 +371,11 @@ impl Config {
                 return Ok((Config::default(), None));
             }
         }
-        let read = Config::read_file;
-        match read(path) {
+        match Self::read_file(path) {
             Ok(c) => Ok((c, None)),
             Err(e) => {
                 let bak = path.with_extension("json.bak");
-                match read(&bak) {
+                match Self::read_file(&bak) {
                     Ok(c) => Ok((c, Some(format!("восстановлено из резерва: {}", e)))),
                     Err(_) => Ok((Config::default(), Some(format!("конфигурация сброшена: {}", e)))),
                 }
@@ -291,9 +388,9 @@ impl Config {
         if !path.exists() && !bak.exists() {
             return Ok(Config::default());
         }
-        match Config::read_file(path) {
+        match Self::read_file(path) {
             Ok(c) => Ok(c),
-            Err(e) => match Config::read_file(&bak) {
+            Err(e) => match Self::read_file(&bak) {
                 Ok(c) => Ok(c),
                 Err(_) => Err(e),
             },
@@ -316,6 +413,7 @@ impl Config {
         let tmp = path.with_extension("json.tmp");
         let mut out = self.clone();
         out.normalize();
+        out.version = VERSION;
         let data = serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?;
         {
             let mut f = fs::OpenOptions::new()
@@ -330,7 +428,10 @@ impl Config {
         }
         let bak = path.with_extension("json.bak");
         let _ = fs::remove_file(&bak);
-        let _ = fs::hard_link(path, &bak);
+        // Жёсткая ссылка почти бесплатна; на ФС без них — обычная копия.
+        if fs::hard_link(path, &bak).is_err() {
+            let _ = fs::copy(path, &bak);
+        }
         fs::rename(&tmp, path).map_err(|e| e.to_string())?;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         if let Some(dir) = path.parent() {
@@ -356,22 +457,72 @@ mod tests {
         assert!(!valid_pkg(""));
     }
 
+    fn cfg_with_rule(role: &str) -> Config {
+        let mut c = Config::default();
+        c.block_mut(role).global.exit = Rule { on: true, delay: 60 };
+        let g = c.block(role).global.clone();
+        c.block_mut(role).apps.insert("com.a.b".into(), App::from_global(&g));
+        c
+    }
+
     #[test]
     fn inherited_rules() {
-        let mut c = Config::default();
-        c.global.exit = Rule { on: true, delay: 60 };
-        c.apps.insert("com.a.b".into(), App::from_global(&c.global.clone()));
-        assert_eq!(c.exit_rule("com.a.b"), Some(60));
+        let mut c = cfg_with_rule(WORK);
+        assert_eq!(c.exit_rule(WORK, "com.a.b"), Some(60));
+        assert_eq!(c.exit_rule(MAIN, "com.a.b"), None);
         {
-            let a = c.apps.get_mut("com.a.b").unwrap();
+            let a = c.block_mut(WORK).apps.get_mut("com.a.b").unwrap();
             a.custom = true;
             a.exit = Rule { on: true, delay: 5 };
         }
-        assert_eq!(c.exit_rule("com.a.b"), Some(5));
-        c.apps.get_mut("com.a.b").unwrap().auto = false;
-        assert_eq!(c.exit_rule("com.a.b"), None);
+        assert_eq!(c.exit_rule(WORK, "com.a.b"), Some(5));
+        c.block_mut(WORK).apps.get_mut("com.a.b").unwrap().auto = false;
+        assert_eq!(c.exit_rule(WORK, "com.a.b"), None);
         c.enabled = false;
-        assert_eq!(c.exit_rule("com.a.b"), None);
+        assert_eq!(c.exit_rule(WORK, "com.a.b"), None);
+    }
+
+    #[test]
+    fn profiles_are_independent() {
+        let mut c = Config::default();
+        c.block_mut(MAIN).global.screen = Rule { on: true, delay: 0 };
+        let g = c.block(MAIN).global.clone();
+        c.block_mut(MAIN).apps.insert("com.m.a".into(), App::from_global(&g));
+        assert_eq!(c.screen_rule(MAIN, "com.m.a"), Some(0));
+        assert_eq!(c.screen_rule(WORK, "com.m.a"), None);
+        assert!(c.block(WORK).apps.is_empty());
+    }
+
+    #[test]
+    fn migrates_v1_to_work() {
+        let raw = r#"{"version":1,"theme":"dark","profile_user":14,
+            "global":{"mode":"suspend","exit":{"on":true,"delay":30}},
+            "profile":{"auto_restore":true},
+            "apps":{"com.a.b":{"frozen":true,"applied":"suspend"}},
+            "quiet_owned":true}"#;
+        let c: Config = serde_json::from_str(raw).unwrap();
+        assert_eq!(c.selected, WORK);
+        assert!(c.block(WORK).apps.contains_key("com.a.b"));
+        assert!(c.block(WORK).quiet_owned);
+        assert!(c.block(MAIN).apps.is_empty());
+        assert_eq!(c.exit_rule(WORK, "com.a.b"), Some(30));
+        assert_eq!(c.block(WORK).global.mode, Mode::Suspend);
+    }
+
+    #[test]
+    fn empty_v1_selects_work() {
+        let c: Config = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert_eq!(c.selected, WORK);
+        assert!(c.block(WORK).apps.is_empty());
+        assert!(c.block(MAIN).apps.is_empty());
+    }
+
+    #[test]
+    fn migrates_v1_auto_to_work() {
+        let raw = r#"{"version":1,"apps":{"com.a.b":{"auto":true}}}"#;
+        let c: Config = serde_json::from_str(raw).unwrap();
+        assert_eq!(c.selected, WORK);
+        assert!(c.block(WORK).apps.contains_key("com.a.b"));
     }
 
     #[test]
@@ -382,6 +533,8 @@ mod tests {
         assert!(c.check().is_err());
         c.lang = "en".into();
         assert!(c.check().is_ok());
+        c.selected = "both".into();
+        assert!(c.check().is_err());
     }
 
     #[test]
@@ -390,7 +543,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let p = dir.join("config.json");
         let mut c = Config::default();
-        c.apps.insert(
+        c.block_mut(WORK).apps.insert(
             "com.a.b".into(),
             App {
                 custom: true,
@@ -403,14 +556,17 @@ mod tests {
                 frozen: true,
             },
         );
+        c.block_mut(MAIN).apps.insert("com.m.a".into(), App::from_global(&Global::default()));
         c.save(&p).unwrap();
         let (loaded, err) = Config::load(&p).unwrap();
         assert!(err.is_none());
-        assert!(loaded.apps["com.a.b"].frozen);
+        assert!(loaded.block(WORK).apps["com.a.b"].frozen);
+        assert!(loaded.block(MAIN).apps.contains_key("com.m.a"));
+        assert_eq!(loaded.version, VERSION);
         fs::write(&p, b"{broken").unwrap();
         let (fallback, err) = Config::load(&p).unwrap();
         assert!(err.is_some());
-        assert!(fallback.apps.is_empty());
+        assert!(fallback.block(WORK).apps.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

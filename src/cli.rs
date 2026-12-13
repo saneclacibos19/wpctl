@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use crate::actions;
 use crate::config::{self, Config, Mode};
 use crate::icons;
-use crate::sys;
+use crate::sys::{self, User};
 use crate::util::{self, Paths};
 
 fn out(v: Value) -> i32 {
@@ -54,10 +54,12 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
 
 // frozen/applied/quiet_owned — состояние этого устройства, а не настройки.
 fn take_settings(cfg: &mut Config) {
-    cfg.quiet_owned = false;
-    for app in cfg.apps.values_mut() {
-        app.frozen = false;
-        app.applied = None;
+    for b in cfg.profiles.values_mut() {
+        b.quiet_owned = false;
+        for app in b.apps.values_mut() {
+            app.frozen = false;
+            app.applied = None;
+        }
     }
 }
 
@@ -72,6 +74,54 @@ fn pairs(args: &[String]) -> Result<Vec<(&str, &str)>, String> {
 
 fn after_save(paths: &Paths) {
     util::signal_daemon(paths, libc::SIGHUP);
+}
+
+/// Вернуть всё, что модуль изменил, в обоих профилях.
+fn restore_both(paths: &Paths) -> Result<(usize, bool), String> {
+    let users = sys::users().unwrap_or_default();
+    let (mut n, mut quiet, mut found) = (0usize, false, false);
+    for role in [config::MAIN, config::WORK] {
+        let Some(user) = sys::resolve(role, &users) else { continue };
+        found = true;
+        let (k, q) = actions::restore_all(paths, role, user.id)?;
+        n += k;
+        quiet |= q;
+    }
+    if !found {
+        return Err("профили не найдены".into());
+    }
+    Ok((n, quiet))
+}
+
+fn role_label(role: &str) -> &'static str {    if role == config::WORK {
+        "Рабочий профиль"
+    } else {
+        "Основной профиль"
+    }
+}
+
+/// Роль, с которой реально работает модуль: выбранная, если она есть на устройстве.
+fn effective(cfg: &Config, users: &[User]) -> String {
+    if sys::resolve(&cfg.selected, users).is_some() {
+        cfg.selected.clone()
+    } else {
+        config::MAIN.to_string()
+    }
+}
+
+fn need_profile(cfg: &Config, users: &[User]) -> Result<(String, User), String> {
+    let role = effective(cfg, users);
+    match sys::resolve(&role, users) {
+        Some(u) => Ok((role, u)),
+        None => Err(format!("{} не найден", role_label(&role))),
+    }
+}
+
+/// Роль и пользователь из файла настроек: так делают все команды, которые работают
+/// с «текущим» профилем из интерфейса.
+fn role_user(paths: &Paths) -> Result<(String, User), String> {
+    let cfg = Config::load(&paths.config()).map(|c| c.0).unwrap_or_default();
+    need_profile(&cfg, &sys::users().unwrap_or_default())
 }
 
 fn icon_url(paths: &Paths, pkg: &str) -> Option<String> {
@@ -98,27 +148,41 @@ fn status(paths: &Paths) -> Value {
     let labels = icons::read_labels(paths);
     let pid = util::daemon_pid(paths);
     let users = sys::users().unwrap_or_default();
-    let user = sys::pick_profile(cfg.profile_user, &users);
-    let installed = user.as_ref().ok().and_then(|u| sys::installed(u.id).ok());
+    let role = effective(&cfg, &users);
+    let user = sys::resolve(&role, &users);
+    let b = cfg.block(&role);
+    let pkgs: Vec<String> = b.apps.keys().cloned().collect();
+    let states = user.as_ref().and_then(|u| sys::app_states(u.id, &pkgs).ok()).unwrap_or_default();
     let profile = match &user {
-        Ok(u) => json!({
+        Some(u) => json!({
+            "role": role,
             "found": true,
             "user": u.id,
             "name": u.name,
+            "managed": u.managed,
             "running": u.running,
             "quiet": u.quiet,
-            "quiet_owned": cfg.quiet_owned,
+            "quiet_owned": b.quiet_owned,
             "supported": sys::quiet_codes(sdk).is_some(),
         }),
-        Err(e) => json!({"found": false, "user": 0, "name": "", "running": false,
-            "quiet": false, "quiet_owned": cfg.quiet_owned,
-            "supported": sys::quiet_codes(sdk).is_some(), "error": e}),
+        None => json!({
+            "role": role,
+            "found": false,
+            "user": 0,
+            "name": "",
+            "managed": false,
+            "running": false,
+            "quiet": false,
+            "quiet_owned": b.quiet_owned,
+            "supported": sys::quiet_codes(sdk).is_some(),
+        }),
     };
-    let apps: Vec<Value> = cfg
+    let apps: Vec<Value> = b
         .apps
         .iter()
         .map(|(pkg, app)| {
             let label = labels.get(pkg).cloned().unwrap_or_else(|| pkg.clone());
+            let st = states.get(pkg);
             json!({
                 "pkg": pkg,
                 "label": label,
@@ -127,31 +191,65 @@ fn status(paths: &Paths) -> Value {
                 "auto": app.auto,
                 "mode": app.mode,
                 "applied": app.applied,
-                "effective_mode": cfg.effective_mode(pkg),
+                "effective_mode": cfg.effective_mode(&role, pkg),
                 "frozen": app.frozen,
-                "installed": installed.as_ref().map(|s| s.contains(pkg)).unwrap_or(true),
+                "installed": st.is_some() || states.is_empty(),
+                "suspended": st.map(|s| s.suspended),
+                "disabled": st.map(|s| s.enabled >= 2),
                 "exit": app.exit,
                 "screen": app.screen,
                 "unfreeze": app.unfreeze,
-                "effective_exit": cfg.exit_rule(pkg),
-                "effective_screen": cfg.screen_rule(pkg),
-                "effective_unfreeze": cfg.unfreeze_for(pkg),
+                "effective_exit": cfg.exit_rule(&role, pkg),
+                "effective_screen": cfg.screen_rule(&role, pkg),
+                "effective_unfreeze": cfg.unfreeze_for(&role, pkg),
             })
         })
         .collect();
-    let profiles: Vec<Value> = users
-        .into_iter()
-        .filter(|u| u.id > 0 && u.managed)
-        .map(|u| json!({"id": u.id, "name": u.name, "running": u.running, "quiet": u.quiet}))
+    let frozen_total: usize =
+        cfg.profiles.values().map(|b| b.apps.values().filter(|a| a.frozen).count()).sum();
+    let profiles: Vec<Value> = [config::MAIN, config::WORK]
+        .iter()
+        .map(|r| {
+            let u = sys::resolve(r, &users);
+            json!({
+                "role": r,
+                "available": u.is_some(),
+                "id": u.as_ref().map(|u| u.id),
+                "name": u.as_ref().map(|u| u.name.clone()).unwrap_or_default(),
+                "quiet": u.as_ref().map(|u| u.quiet).unwrap_or(false),
+                "running": u.as_ref().map(|u| u.running).unwrap_or(false),
+            })
+        })
         .collect();
+    let warning = std::fs::read_to_string(paths.warning())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let notice = if sys::resolve(&cfg.selected, &users).is_none() {
+        format!("{} не найден", role_label(&cfg.selected))
+    } else {
+        String::new()
+    };
     json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "sdk": sdk,
         "profiles": profiles,
+        "selected": cfg.selected,
+        "notice": notice,
+        "warning": warning,
+        "frozen_total": frozen_total,
         "daemon": {"running": pid.is_some(), "pid": pid},
         "config_error": cfg_err,
-        "config": cfg,
+        "config": {
+            "theme": cfg.theme,
+            "lang": cfg.lang,
+            "enabled": cfg.enabled,
+            "verbose": cfg.verbose,
+            "selected": cfg.selected,
+            "global": b.global,
+            "profile": b.profile,
+        },
         "profile": profile,
         "apps": apps,
     })
@@ -161,19 +259,27 @@ fn available(paths: &Paths) -> Value {
     let Ok((cfg, _)) = Config::load(&paths.config()) else {
         return json!({"ok": false, "error": "конфигурация недоступна"});
     };
-    let Some(user) = sys::find_profile(cfg.profile_user).ok() else {
-        return json!({"ok": false, "error": "рабочий профиль не найден"});
+    let users = sys::users().unwrap_or_default();
+    let (role, user) = match need_profile(&cfg, &users) {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "error": e}),
     };
     let labels = icons::read_labels(paths);
+    // В основном профиле не предлагаем лаунчер и клавиатуру: отключив их, устройство
+    // не разблокировать, а восстановить состояние будет нечем.
+    let skip = if role == config::MAIN { sys::essentials() } else { Default::default() };
     let mut list = Vec::new();
     match sys::launchers(user.id) {
         Ok(pkgs) => {
             for pkg in pkgs {
+                if skip.contains(&pkg) || (role == config::MAIN && sys::protected(&pkg)) {
+                    continue;
+                }
                 list.push(json!({
                     "pkg": pkg,
                     "label": labels.get(&pkg).cloned().unwrap_or_else(|| pkg.clone()),
                     "icon": icon_url(paths, &pkg),
-                    "added": cfg.apps.contains_key(&pkg),
+                    "added": cfg.block(&role).apps.contains_key(&pkg),
                 }));
             }
         }
@@ -187,7 +293,9 @@ fn available(paths: &Paths) -> Value {
 
 fn diag(paths: &Paths) -> Value {
     let (cfg, err) = Config::load(&paths.config()).unwrap_or((Config::default(), Some("ошибка".into())));
-    let user = sys::find_profile(cfg.profile_user);
+    let users = sys::users().unwrap_or_default();
+    let role = effective(&cfg, &users);
+    let user = sys::resolve(&role, &users);
     let dex = paths.dex().exists();
     json!({
         "ok": true,
@@ -201,7 +309,7 @@ fn diag(paths: &Paths) -> Value {
         "config_error": err,
         "dex": dex,
         "icons": std::fs::read_dir(paths.icons()).map(|d| d.filter_map(|e| e.ok()).count()).unwrap_or(0),
-        "profile": match user { Ok(u) => json!({"id": u.id, "name": u.name, "quiet": u.quiet, "running": u.running, "managed": u.managed}), Err(e) => json!({"error": e}) },
+        "profile": match user { Some(u) => json!({"role": role, "id": u.id, "name": u.name, "quiet": u.quiet, "running": u.running, "managed": u.managed}), None => json!({"role": role, "error": "не найден"}) },
         "log": util::read_log_tail(paths, 4096),
     })
 }
@@ -254,23 +362,27 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
         "status" => out(status(paths)),
         "available" => out(available(paths)),
         "icons" => {
-            let Some(user) = sys::find_profile(Config::load(&paths.config()).map(|c| c.0.profile_user).unwrap_or(0)).ok() else {
-                return fail("рабочий профиль не найден");
-            };
-            match icons::ensure(paths, user.id) {
-                Ok(n) => out(json!({"ok": true, "generated": n})),
-                Err(e) => fail(e),
+            let users = sys::users().unwrap_or_default();
+            let mut n = 0;
+            for role in [config::MAIN, config::WORK] {
+                if let Some(u) = sys::resolve(role, &users) {
+                    if let Ok(k) = icons::ensure(paths, u.id) {
+                        n += k;
+                    }
+                }
             }
+            out(json!({"ok": true, "generated": n}))
         }
         "diag" => out(diag(paths)),
         "add" => {
             if rest.is_empty() {
                 return fail("укажите пакеты");
             }
-            let Some(user) = sys::find_profile(Config::load(&paths.config()).map(|c| c.0.profile_user).unwrap_or(0)).ok() else {
-                return fail("рабочий профиль не найден");
+            let (role, user) = match role_user(paths) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
             };
-            match actions::add(paths, user.id, rest) {
+            match actions::add(paths, &role, user.id, rest) {
                 Ok(n) => {
                     after_save(paths);
                     out(json!({"ok": true, "added": n}))
@@ -282,14 +394,15 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
             if rest.is_empty() {
                 return fail("укажите пакет");
             }
-            let Some(user) = sys::find_profile(Config::load(&paths.config()).map(|c| c.0.profile_user).unwrap_or(0)).ok() else {
-                return fail("рабочий профиль не найден");
+            let (role, user) = match role_user(paths) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
             };
             for pkg in rest {
                 if !config::valid_pkg(pkg) {
                     return fail(format!("некорректный пакет: {}", pkg));
                 }
-                if let Err(e) = actions::remove(paths, user.id, pkg) {
+                if let Err(e) = actions::remove(paths, &role, user.id, pkg) {
                     return fail(e);
                 }
             }
@@ -298,13 +411,14 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
         }
         "freeze" | "unfreeze" => {
             let Some(pkg) = rest.first() else { return fail("укажите пакет") };
-            let Some(user) = sys::find_profile(Config::load(&paths.config()).map(|c| c.0.profile_user).unwrap_or(0)).ok() else {
-                return fail("рабочий профиль не найден");
+            let (role, user) = match role_user(paths) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
             };
             let r = if cmd == "freeze" {
-                actions::freeze(paths, user.id, pkg, actions::Why::Manual)
+                actions::freeze(paths, &role, user.id, pkg, actions::Why::Manual)
             } else {
-                actions::unfreeze(paths, user.id, pkg)
+                actions::unfreeze(paths, &role, user.id, pkg)
             };
             match r {
                 Ok(changed) => out(json!({"ok": true, "changed": changed})),
@@ -313,15 +427,21 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
         }
         "profile" => {
             let Some(on) = rest.first() else { return fail("укажите on/off") };
-            let on = match on.as_str() {
-                "on" => true,
-                "off" => false,
+            // Команда говорит про профиль, а Quiet Mode — обратное: «выключить профиль» = Quiet Mode включить.
+            let quiet = match on.as_str() {
+                "on" => false,
+                "off" => true,
                 _ => return fail("укажите on/off"),
             };
-            let Some(user) = sys::find_profile(Config::load(&paths.config()).map(|c| c.0.profile_user).unwrap_or(0)).ok() else {
-                return fail("рабочий профиль не найден");
+            let cfg = Config::load(&paths.config()).map(|c| c.0).unwrap_or_default();
+            let users = sys::users().unwrap_or_default();
+            if effective(&cfg, &users) != config::WORK {
+                return fail("Quiet Mode есть только у рабочего профиля");
+            }
+            let Some(user) = sys::resolve(config::WORK, &users) else {
+                return fail("Рабочий профиль не найден");
             };
-            match actions::set_quiet(paths, user.id, on, false) {
+            match actions::set_quiet(paths, config::WORK, user.id, quiet, false) {
                 Ok(_) => {
                     after_save(paths);
                     out(json!({"ok": true}))
@@ -342,6 +462,9 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
                 Ok(k) => k,
                 Err(e) => return fail(e),
             };
+            // Список пользователей читаем один раз: внутри цикла он не меняется,
+            // а каждый вызов — отдельный процесс dumpsys.
+            let users = sys::users().unwrap_or_default();
             for (k, v) in kvs {
                 let r = match k {
                     "enabled" => parse_bool(v).map(|b| cfg.enabled = b),
@@ -362,17 +485,27 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
                             Err("язык: auto/ru/en".into())
                         }
                     }
-                    "profile_user" => v
-                        .parse::<i32>()
-                        .map(|n| cfg.profile_user = n)
-                        .map_err(|_| "profile_user: число".to_string()),
-                    "exit_on" => parse_bool(v).map(|b| cfg.global.exit.on = b),
-                    "exit_delay" => parse_u64(v).map(|n| cfg.global.exit.delay = n),
-                    "screen_on" => parse_bool(v).map(|b| cfg.global.screen.on = b),
-                    "screen_delay" => parse_u64(v).map(|n| cfg.global.screen.delay = n),
-                    "unfreeze" => parse_bool(v).map(|b| cfg.global.unfreeze = b),
-                    "mode" => parse_mode(v).map(|m| cfg.global.mode = m),
-                    _ => Err(format!("неизвестный ключ: {}", k)),
+                    "profile" => {
+                        if v == config::MAIN || v == config::WORK {
+                            cfg.selected = v.to_string();
+                            Ok(())
+                        } else {
+                            Err("профиль: main/work".into())
+                        }
+                    }
+                    _ => {
+                        let role = effective(&cfg, &users);
+                        let b = cfg.block_mut(&role);
+                        match k {
+                            "exit_on" => parse_bool(v).map(|b2| b.global.exit.on = b2),
+                            "exit_delay" => parse_u64(v).map(|n| b.global.exit.delay = n),
+                            "screen_on" => parse_bool(v).map(|b2| b.global.screen.on = b2),
+                            "screen_delay" => parse_u64(v).map(|n| b.global.screen.delay = n),
+                            "unfreeze" => parse_bool(v).map(|b2| b.global.unfreeze = b2),
+                            "mode" => parse_mode(v).map(|m| b.global.mode = m),
+                            _ => Err(format!("неизвестный ключ: {}", k)),
+                        }
+                    }
                 };
                 if let Err(e) = r {
                     return fail(e);
@@ -396,11 +529,12 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
                 Ok(c) => c,
                 Err(e) => return fail(e),
             };
+            let role = effective(&cfg, &sys::users().unwrap_or_default());
             let kvs = match pairs(&rest[1..]) {
                 Ok(k) => k,
                 Err(e) => return fail(e),
             };
-            let mut app = match cfg.apps.get(pkg).cloned() {
+            let mut app = match cfg.block(&role).apps.get(pkg).cloned() {
                 Some(a) => a,
                 None => return fail("приложение не в списке"),
             };
@@ -420,7 +554,7 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
                     return fail(e);
                 }
             }
-            cfg.apps.insert(pkg.clone(), app);
+            cfg.block_mut(&role).apps.insert(pkg.clone(), app);
             match cfg.save(&paths.config()) {
                 Ok(_) => {
                     after_save(paths);
@@ -438,17 +572,21 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
                 Ok(c) => c,
                 Err(e) => return fail(e),
             };
+            if effective(&cfg, &sys::users().unwrap_or_default()) != config::WORK {
+                return fail("правила профиля доступны только рабочему профилю");
+            }
             let kvs = match pairs(rest) {
                 Ok(k) => k,
                 Err(e) => return fail(e),
             };
             for (k, v) in kvs {
+                let b = cfg.block_mut(config::WORK);
                 let r = match k {
-                    "inactive_on" => parse_bool(v).map(|b| cfg.profile.inactive.on = b),
-                    "inactive_delay" => parse_u64(v).map(|n| cfg.profile.inactive.delay = n),
-                    "screen_on" => parse_bool(v).map(|b| cfg.profile.screen.on = b),
-                    "screen_delay" => parse_u64(v).map(|n| cfg.profile.screen.delay = n),
-                    "auto_restore" => parse_bool(v).map(|b| cfg.profile.auto_restore = b),
+                    "inactive_on" => parse_bool(v).map(|b2| b.profile.inactive.on = b2),
+                    "inactive_delay" => parse_u64(v).map(|n| b.profile.inactive.delay = n),
+                    "screen_on" => parse_bool(v).map(|b2| b.profile.screen.on = b2),
+                    "screen_delay" => parse_u64(v).map(|n| b.profile.screen.delay = n),
+                    "auto_restore" => parse_bool(v).map(|b2| b.profile.auto_restore = b2),
                     _ => Err(format!("неизвестный ключ: {}", k)),
                 };
                 if let Err(e) = r {
@@ -472,8 +610,10 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
                 Ok(c) => c,
                 Err(e) => return fail(e),
             };
-            let g = cfg.global.clone();
-            for app in cfg.apps.values_mut() {
+            let role = effective(&cfg, &sys::users().unwrap_or_default());
+            let b = cfg.block_mut(&role);
+            let g = b.global.clone();
+            for app in b.apps.values_mut() {
                 app.custom = false;
                 app.exit = g.exit.clone();
                 app.screen = g.screen.clone();
@@ -489,13 +629,12 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
             }
         }
         "restore-all" => {
-            let Some(user) = sys::find_profile(Config::load(&paths.config()).map(|c| c.0.profile_user).unwrap_or(0)).ok() else {
-                return fail("рабочий профиль не найден");
-            };
-            match actions::restore_all(paths, user.id) {
-                Ok((n, q)) => {
+            // Демон морозит приложения обеих ролей, поэтому и восстанавливать нужно обе:
+            // иначе при удалении модуля вторая половина остаётся отключённой навсегда.
+            match restore_both(paths) {
+                Ok((n, quiet)) => {
                     after_save(paths);
-                    out(json!({"ok": true, "unfrozen": n, "quiet": q}))
+                    out(json!({"ok": true, "unfrozen": n, "quiet": quiet}))
                 }
                 Err(e) => fail(e),
             }
@@ -519,8 +658,17 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
                 Ok(c) => c,
                 Err(_) => return fail("некорректный JSON"),
             };
-            // frozen/applied/quiet_owned — состояние этого устройства, а не настройки.
+            if let Err(e) = cfg.check() {
+                return fail(e);
+            }
+            // Настройки привязаны к роли профиля, поэтому импорт на другом устройстве
+            // ложится на его основной и рабочий профили.
             take_settings(&mut cfg);
+            // Сначала снимаем то, что модуль уже изменил в системе: иначе отметки
+            // пропадут, а приложения останутся отключёнными без хозяина.
+            if let Err(e) = restore_both(paths) {
+                util::log(paths, &format!("импорт без разморозки: {}", e));
+            }
             let _l = match util::ConfigLock::take(paths) {
                 Ok(l) => l,
                 Err(e) => return fail(e),
@@ -528,7 +676,8 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
             match cfg.save(&paths.config()) {
                 Ok(_) => {
                     after_save(paths);
-                    out(json!({"ok": true, "apps": cfg.apps.len()}))
+                    let users = sys::users().unwrap_or_default();
+                    out(json!({"ok": true, "apps": cfg.block(&effective(&cfg, &users)).apps.len()}))
                 }
                 Err(e) => fail(e),
             }
@@ -573,17 +722,19 @@ mod tests {
     #[test]
     fn import_keeps_settings_only() {
         let mut cfg: Config = serde_json::from_str(
-            r#"{"theme":"dark","quiet_owned":true,
-                "apps":{"com.a.b":{"custom":true,"mode":"disable","frozen":true,"applied":"disable"}}}"#,
+            r#"{"version":2,"theme":"dark","selected":"work","profiles":{
+                "work":{"quiet_owned":true,"apps":{"com.a.b":{"custom":true,"mode":"disable","frozen":true,"applied":"disable"}}},
+                "main":{"apps":{"com.m.a":{"frozen":true}}}}}"#,
         )
         .unwrap();
         take_settings(&mut cfg);
-        let app = &cfg.apps["com.a.b"];
+        let work = cfg.block(config::WORK);
+        let app = &work.apps["com.a.b"];
         assert_eq!(cfg.theme, "dark");
         assert!(app.custom && !app.frozen);
         assert_eq!(app.mode, Mode::Disable);
         assert!(app.applied.is_none());
-        assert!(!cfg.quiet_owned);
+        assert!(!work.quiet_owned);
+        assert!(cfg.block(config::MAIN).apps["com.m.a"].frozen == false);
     }
 }
-
