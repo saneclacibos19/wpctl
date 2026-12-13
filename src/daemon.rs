@@ -87,6 +87,8 @@ struct Daemon {
     logcat: Option<Child>,
     pending: String,
     reapply_left: u8,
+    /// Почему закончился цикл: попадает в журнал перед выходом.
+    stop: String,
 }
 
 fn write_pid(p: &Paths) -> Result<(), String> {
@@ -129,6 +131,11 @@ pub fn run(p: &Paths) -> i32 {
         eprintln!("wpctl daemon: нужен root");
         return 1;
     }
+    // Паника в release обрывает процесс; без этого хука причина не попадала бы в журнал.
+    let hook_paths = p.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        util::log(&hook_paths, &format!("паника: {}", info));
+    }));
     let _lock = match util::try_lock_daemon(p) {
         Ok(Some(f)) => f,
         Ok(None) => return 0,
@@ -147,6 +154,8 @@ pub fn run(p: &Paths) -> i32 {
         }
     };
     d.loop_();
+    // Причину остановки должен знать журнал: иначе супервизор перезапускает демон молча.
+    util::log(p, &format!("демон остановлен: {:?}", d.stop));
     if let Some(mut c) = d.logcat.take() {
         let _ = c.kill();
         let _ = c.wait();
@@ -178,6 +187,7 @@ impl Daemon {
             logcat: None,
             pending: String::new(),
             reapply_left: 0,
+            stop: String::new(),
         };
         for role in Role::ALL {
             let user = d.st[idx(role)].user;
@@ -437,6 +447,7 @@ impl Daemon {
             // Модуль выключили в менеджере: снять всё, что модуль изменил, и выйти.
             if self.p.root.join("disable").exists() {
                 self.unwind();
+                self.stop = "модуль выключен".into();
                 return;
             }
             let mut fds = [
@@ -447,10 +458,12 @@ impl Daemon {
             self.arm();
             let r = unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
             if r < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                util::log(&self.p, &format!("poll: {}", std::io::Error::last_os_error()));
+                util::log(&self.p, &format!("poll: {}", e));
+                self.stop = format!("poll: {}", e);
                 break;
             }
             if fds[0].revents != 0 {
@@ -462,22 +475,29 @@ impl Daemon {
                 self.fire_due();
             }
             if fds[2].revents & libc::POLLIN != 0 {
-                if !self.read_signals() {
+                let sig = self.read_signals();
+                if sig == 0 {
+                    self.stop = "SIGTERM".into();
+                    break;
+                }
+                if sig > 0 {
+                    self.stop = format!("SIG{}", sig);
                     break;
                 }
             }
         }
     }
 
-    fn read_signals(&mut self) -> bool {
+    /// 0 — сигнал на выход, -1 — обработка не требуется, иначе номер сигнала на выход.
+    fn read_signals(&mut self) -> i32 {
         let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::signalfd_siginfo>();
         let n = unsafe { libc::read(self.sfd, &mut info as *mut _ as *mut libc::c_void, size) };
         if n != size as isize {
-            return true;
+            return -1;
         }
         match info.ssi_signo as i32 {
-            libc::SIGTERM | libc::SIGINT => return false,
+            libc::SIGTERM | libc::SIGINT => return 0,
             libc::SIGHUP => {
                 self.reload();
                 self.cancel_all();
@@ -527,7 +547,7 @@ impl Daemon {
             }
             _ => {}
         }
-        true
+        -1
     }
 
     fn read_logcat(&mut self) {
