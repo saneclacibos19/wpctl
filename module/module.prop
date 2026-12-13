@@ -1,0 +1,7 @@
+id=wpctl
+name=Work Profile Controller
+version=1.0.0
+versionCode=1
+author=WPK
+description=Управление приложениями рабочего профиля: заморозка по выходу и выключению экрана, Quiet Mode, WebUI. Настройки в /data/adb/wpctl.
+webui=true
