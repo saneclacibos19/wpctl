@@ -8,6 +8,7 @@ const CMD: &str = "/system/bin/cmd";
 const DUMPSYS: &str = "/system/bin/dumpsys";
 const GETPROP: &str = "/system/bin/getprop";
 const SERVICE: &str = "/system/bin/service";
+const PS: &str = "/system/bin/ps";
 
 #[derive(Clone, Debug)]
 pub struct User {
@@ -230,6 +231,34 @@ pub fn launchers(user: i32) -> Result<Vec<String>, String> {
 pub struct AppState {
     pub enabled: i32,
     pub suspended: bool,
+    pub stopped: bool,
+}
+
+fn parse_running(text: &str, user: i32, pkgs: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let prefix = format!("u{}_", user);
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(owner), Some(name)) = (cols.next(), cols.next()) else { continue };
+        // `ps` подписывает процессы приложений как u<user>_a<id>; так профили не перепутать.
+        if !owner.starts_with(&prefix) {
+            continue;
+        }
+        for pkg in pkgs {
+            if name == pkg || name.strip_prefix(pkg).is_some_and(|rest| rest.starts_with(':')) {
+                out.insert(pkg.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Приложения пользователя, у которых сейчас есть процесс.
+pub fn running(user: i32, pkgs: &[String]) -> BTreeSet<String> {
+    match run(PS, &["-A", "-o", "USER,NAME"]) {
+        Ok(o) => parse_running(&String::from_utf8_lossy(&o.stdout), user, pkgs),
+        Err(_) => BTreeSet::new(),
+    }
 }
 
 /// Разбор `dumpsys package`: состояние приписывается пакету из ближайшего заголовка.
@@ -249,15 +278,18 @@ fn parse_states(text: &str, user: i32) -> BTreeMap<String, AppState> {
             }
             let mut enabled = None;
             let mut suspended = None;
+            let mut stopped = false;
             for kv in t.split_whitespace() {
                 if let Some(v) = kv.strip_prefix("enabled=") {
                     enabled = v.parse().ok();
                 } else if let Some(v) = kv.strip_prefix("suspended=") {
                     suspended = v.parse().ok();
+                } else if let Some(v) = kv.strip_prefix("stopped=") {
+                    stopped = v == "true";
                 }
             }
             if let (Some(enabled), Some(suspended)) = (enabled, suspended) {
-                out.entry(pkg.to_string()).or_insert(AppState { enabled, suspended });
+                out.entry(pkg.to_string()).or_insert(AppState { enabled, suspended, stopped });
             }
         }
     }
@@ -357,6 +389,11 @@ pub fn disable_cmd(user: i32, pkg: &str) -> Result<(), String> {
 
 pub fn enable_cmd(user: i32, pkg: &str) -> Result<(), String> {
     check(&run(PM, &["enable", "--user", &user.to_string(), pkg])?).map(|_| ())
+}
+
+/// Снять флаг stopped после force-stop, не запуская приложение.
+pub fn unstop_cmd(user: i32, pkg: &str) -> Result<(), String> {
+    check(&run(PM, &["unstop", "--user", &user.to_string(), pkg])?).map(|_| ())
 }
 
 pub fn suspend_cmd(user: i32, pkg: &str) -> Result<(), String> {
@@ -492,10 +529,32 @@ Packages:
         assert_eq!(s["com.a.b"].enabled, 2);
         assert!(!s["com.c.d"].suspended);
         assert_eq!(s["com.c.d"].enabled, 0);
+        assert!(s["com.c.d"].stopped);
         // Пустой заголовок `User 0:` ниже не должен стирать прочитанное состояние.
         assert_eq!(s["com.e.f"].enabled, 3);
         let other = parse_states(text, 10);
         assert_eq!(other.len(), 1);
         assert!(other["com.c.d"].suspended);
+    }
+
+    #[test]
+    fn running_processes_are_matched_by_package_and_user() {
+        let text = "\
+USER         NAME
+u10_a123     com.foo
+u10_a124     com.foo:remote
+u10_a125     com.foo.bar
+u0_a123      com.foo
+system       com.foo
+u1_a123      com.foo
+u10_i42      com.foo:isolated
+";
+        let pkgs = vec!["com.foo".to_string(), "com.foo.bar".to_string()];
+        let found = parse_running(text, 10, &pkgs);
+        assert!(found.contains("com.foo"));
+        assert!(found.contains("com.foo.bar"));
+        let main = parse_running(text, 0, &pkgs);
+        assert_eq!(main.len(), 1);
+        assert!(main.contains("com.foo"));
     }
 }

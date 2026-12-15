@@ -390,15 +390,15 @@ function renderNav() {
 }
 
 function stateChip(app) {
-  const st = S.status || {};
-  const cfg = st.config || {};
-  const p = st.profile || {};
+  const p = (S.status && S.status.profile) || {};
   if (!app.installed) return `<span class="chip warn"><svg class="i"><use href="#i-alert"/></svg>${tr('нет')}</span>`;
   if (app.disabled) return `<span class="chip frozen"><svg class="i"><use href="#i-lock"/></svg>${tr('отключено')}</span>`;
   if (app.suspended) return `<span class="chip frozen"><svg class="i"><use href="#i-snow"/></svg>${tr('приостановлено')}</span>`;
-  if (app.frozen) return `<span class="chip frozen"><svg class="i"><use href="#i-snow"/></svg>${tr('заморожено')}</span>`;
-  if (!cfg.enabled || (p.role === 'work' && p.quiet)) return `<span class="chip mute">${tr('неактивно')}</span>`;
-  return `<span class="chip good">${tr('активно')}</span>`;
+  // Активно только при живом процессе: после запуска soft/hard приложение снова активное,
+  // а без процесса оно остановлено, даже если приложение включено.
+  if (app.running) return `<span class="chip good">${tr('активно')}</span>`;
+  if (p.role === 'work' && p.quiet) return `<span class="chip mute">${tr('неактивно')}</span>`;
+  return `<span class="chip mute">${tr('остановлено')}</span>`;
 }
 
 function modeRow(scope, pkg, mode) {
@@ -460,6 +460,10 @@ function renderApps() {
   }
   const g = st.config.global;
   const apps = st.apps || [];
+  const quiet = !!(st.profile && st.profile.quiet);
+  const canRestore = apps.some((a) => a.frozen || (a.installed && a.stopped));
+  const restoreOff = quiet || !canRestore;
+  const restoreTitle = quiet ? tr('Профиль выключен') : (!canRestore ? tr('Нет приложений для включения') : '');
 
   let html = `<div class="section-title">Общие правила</div>
   <div class="card">
@@ -469,9 +473,14 @@ function renderApps() {
     ${switchRow('Разморозка при разблокировке', 'Возвращать приложения после снятия блокировки', 'global', null, 'unfreeze', g.unfreeze)}
     <div class="notice"><svg class="i"><use href="#i-info"/></svg>Можно включить только одно правило: после выхода или после экрана.</div>
   </div>
-  <button class="btn outline block" data-act="apply-global" style="margin-bottom:4px">
-    <svg class="i"><use href="#i-reset"/></svg>Применить ко всем
-  </button>
+  <div class="quick-actions">
+    <button class="btn outline small" data-act="apply-global">
+      <svg class="i"><use href="#i-reset"/></svg>Применить ко всем
+    </button>
+    <button class="btn tonal small" data-act="restore-stopped"${restoreOff ? ' disabled' : ''}${restoreTitle ? ` title="${esc(restoreTitle)}"` : ''}>
+      <svg class="i"><use href="#i-play"/></svg>Включить остановленные
+    </button>
+  </div>
   <div class="section-head"><div class="section-title">${tr('Приложения')} · ${apps.length}</div>
     <button class="btn tonal small" data-act="edit"><svg class="i"><use href="#i-plus"/></svg>Изменить</button></div>`;
 
@@ -1227,6 +1236,16 @@ async function onApply() {
   toast('Список обновлён');
 }
 
+async function restoreStopped() {
+  const r = await api('restore-apps');
+  if (!r.ok) {
+    toast(r.error || 'Ошибка');
+    return;
+  }
+  await loadStatus(true);
+  toast(r.restored ? tr('Восстановлено приложений: {n}', { n: r.restored }) : tr('Нет приложений для включения'));
+}
+
 async function toggleTheme(mode) {
   const r = await api(`cfg theme=${mode}`);
   if (!r.ok) {
@@ -1337,6 +1356,8 @@ function bindEvents() {
       askRemove(pkg);
     } else if (a === 'apply-global') {
       askApplyGlobal();
+    } else if (a === 'restore-stopped') {
+      await restoreStopped();
     } else if (a === 'profile-toggle') {
       askProfile();
     } else if (a === 'restart') {

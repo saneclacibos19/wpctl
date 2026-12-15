@@ -167,6 +167,7 @@ fn status(paths: &Paths) -> Value {
     let b = cfg.block(&role);
     let pkgs: Vec<String> = b.apps.keys().cloned().collect();
     let states = user.as_ref().and_then(|u| sys::app_states(u.id, &pkgs).ok()).unwrap_or_default();
+    let running = user.as_ref().map(|u| sys::running(u.id, &pkgs)).unwrap_or_default();
     let profile = match &user {
         Some(u) => json!({
             "role": role,
@@ -208,6 +209,8 @@ fn status(paths: &Paths) -> Value {
                 "effective_mode": cfg.effective_mode(&role, pkg),
                 "frozen": app.frozen,
                 "installed": st.is_some() || states.is_empty(),
+                "running": running.contains(pkg),
+                "stopped": st.map(|s| s.stopped),
                 "suspended": st.map(|s| s.suspended),
                 "disabled": st.map(|s| s.enabled >= 2),
                 "exit": app.exit,
@@ -654,6 +657,19 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
                 Ok((n, quiet)) => {
                     after_save(paths);
                     out(json!({"ok": true, "unfrozen": n, "quiet": quiet}))
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "restore-apps" => {
+            let (role, user) = match role_user(paths) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            match actions::restore_apps(paths, &role, user.id) {
+                Ok(n) => {
+                    after_save(paths);
+                    out(json!({"ok": true, "restored": n}))
                 }
                 Err(e) => fail(e),
             }

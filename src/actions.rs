@@ -57,6 +57,8 @@ pub struct Report {
     pub done: Vec<String>,
     pub failed: Vec<(String, String)>,
     pub error: Option<String>,
+    /// Разовая остановка (soft/hard) выполнена, хотя отметки frozen у неё нет.
+    pub stopped: bool,
 }
 
 fn thaw(user: i32, pkg: &str, app: &App) -> Result<(), String> {
@@ -194,6 +196,7 @@ pub fn freeze_many(paths: &Paths, role: &str, user: i32, items: &[(String, Why)]
             };
             match r {
                 Ok(_) => {
+                    report.stopped = true;
                     if cfg.verbose {
                         log(paths, &format!("остановлен ({}): {}", mode.name(), pkg));
                     }
@@ -314,7 +317,7 @@ pub fn freeze(paths: &Paths, role: &str, user: i32, pkg: &str, why: Why) -> Resu
     }
     match r.failed.into_iter().next() {
         Some((_, e)) => Err(e),
-        None => Ok(!r.done.is_empty()),
+        None => Ok(!r.done.is_empty() || r.stopped),
     }
 }
 
@@ -380,6 +383,66 @@ pub fn restore_all(paths: &Paths, role: &str, user: i32) -> Result<(usize, bool)
         return Err(failed.join("; "));
     }
     Ok((n, quiet))
+}
+
+/// Вернуть приложениям профиля исходное состояние по кнопке «Включить остановленные»:
+/// снять заморозку модуля, а у остальных — только флаг stopped после жёсткой остановки.
+/// Чужое отключение и приостановку не трогаем; мягкая остановка блокировок не оставляет.
+pub fn restore_apps(paths: &Paths, role: &str, user: i32) -> Result<usize, String> {
+    let _l = ConfigLock::take(paths)?;
+    let mut cfg = Config::load_required(&paths.config())?;
+    let pkgs: Vec<String> = cfg.block(role).apps.keys().cloned().collect();
+    if pkgs.is_empty() {
+        return Ok(0);
+    }
+    if role == crate::config::WORK && sys::quiet_get(user).unwrap_or(false) {
+        return Err("Профиль выключен".into());
+    }
+    let mut changed = false;
+    let mut failed = Vec::new();
+    let mut unstop = Vec::new();
+    for pkg in &pkgs {
+        let Some(app) = cfg.block(role).apps.get(pkg) else { continue };
+        if app.frozen {
+            match thaw(user, pkg, app) {
+                Ok(_) => {
+                    if let Some(a) = cfg.block_mut(role).apps.get_mut(pkg) {
+                        a.frozen = false;
+                        a.applied = None;
+                    }
+                    changed = true;
+                    // После enable/unsuspend флаг stopped тоже мог остаться; удалённый
+                    // из профиля пакет не трогаем — unstop по нему вернёт ошибку.
+                    if matches!(sys::app_state(user, pkg), Ok(Some(_))) {
+                        unstop.push(pkg.clone());
+                    }
+                }
+                Err(e) => failed.push(format!("{}: {}", pkg, e)),
+            }
+            continue;
+        }
+        // Без заморозки снимаем только stopped у включённого и не приостановленного:
+        // так возвращается жёсткая остановка, а чужое отключение остаётся как было.
+        if let Ok(Some(st)) = sys::app_state(user, pkg) {
+            if st.enabled < 2 && !st.suspended && st.stopped {
+                unstop.push(pkg.clone());
+            }
+        }
+    }
+    let mut restored = 0;
+    for pkg in unstop {
+        match sys::unstop_cmd(user, &pkg) {
+            Ok(_) => restored += 1,
+            Err(e) => failed.push(format!("{}: {}", pkg, e)),
+        }
+    }
+    if changed {
+        cfg.save(&paths.config())?;
+    }
+    if !failed.is_empty() {
+        return Err(failed.join("; "));
+    }
+    Ok(restored)
 }
 
 pub fn reconcile(paths: &Paths, role: &str, user: i32) {
@@ -465,7 +528,7 @@ mod tests {
     }
 
     fn states(enabled: i32, suspended: bool) -> BTreeMap<String, sys::AppState> {
-        BTreeMap::from([("com.a.b".to_string(), sys::AppState { enabled, suspended })])
+        BTreeMap::from([("com.a.b".to_string(), sys::AppState { enabled, suspended, stopped: false })])
     }
 
     #[test]

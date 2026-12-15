@@ -342,6 +342,24 @@ body::before {
 .btn:disabled { opacity: .45; pointer-events: none; }
 .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
 .btn-row .btn { flex: 1; min-width: 130px; }
+.quick-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.quick-actions .btn {
+  min-height: 44px;
+  padding: 8px;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.2;
+}
+.quick-actions .btn .i { width: 16px; height: 16px; }
+@media (max-width: 380px) {
+  .quick-actions .btn { font-size: 12px; }
+  .quick-actions .btn .i { display: none; }
+}
 
 .icon-btn {
   width: 42px; height: 42px;

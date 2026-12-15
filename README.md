@@ -9,7 +9,7 @@ A root module for Android that manages apps in the main and work profiles, and t
 [![KernelSU / OriginSU](https://img.shields.io/badge/root-KernelSU%20%2F%20OriginSU-6E56CF)](#installation)
 [![Rust](https://img.shields.io/badge/daemon-Rust-DEA584?logo=rust&logoColor=black)](#architecture-and-files)
 
-**[Download wpctl-1.1.0.zip](dist/wpctl-1.1.0.zip)** · [Release v1.1.0](https://github.com/saneclacibos19/wpctl/releases/tag/v1.1.0)
+**[Download wpctl-1.1.1.zip](dist/wpctl-1.1.1.zip)**
 
 ## Screenshots
 
@@ -23,12 +23,14 @@ A root module for Android that manages apps in the main and work profiles, and t
 
 ## What it does
 
-- Freezes selected work profile apps with `pm suspend --user <id>` and `am force-stop`. Data, settings and accounts stay in place, and Android will not start the app until you unfreeze it.
+- Stops selected apps of the current profile (main or work) with the chosen method. Data, settings and accounts stay in place.
 - After exit: freezes an app when it leaves the foreground, immediately or after a delay. The timer follows activity stops, not pauses, so dialogs, the notification shade, split screen and picture-in-picture do not count as leaving.
 - After screen off: freezes an app when the screen turns off, immediately or after a delay. Turning the screen on cancels a pending timer.
 - Four stop methods: Disable, Soft stop, Hard stop and Suspend.
+- Real status in the app list and in the app details: `Active` while the app has a live process, `Stopped` when it does not, `Disabled` or `Suspended` according to the system state. A soft- or hard-stopped app becomes `Active` again as soon as you launch it.
+- `Turn on stopped apps` next to `Apply to all`: enables apps disabled by the module, unsuspends suspended ones and clears Android's `stopped` flag for enabled apps in the list. Apps disabled or suspended outside the module are left alone.
 - Unfreeze on unlock: restores apps the module froze and leaves everything else alone.
-- Edit mode: adds work profile apps and removes managed ones in one pass, with search, icons and multiple selection.
+- Edit mode: adds apps of the current profile and removes managed ones in one pass, with search, icons and multiple selection.
 - Manual freeze and unfreeze. Removing an app from the list restores the state it had before.
 - Global rules with per-app overrides, a per-app automation switch, and a one-tap return to the global rules.
 - Two profiles, independent: the main one and the work one, each with its own apps, rules and stop method. One daemon serves both.
@@ -37,14 +39,14 @@ A root module for Android that manages apps in the main and work profiles, and t
 
 ## Stop methods
 
-| Method | Command | Behavior |
-| --- | --- | --- |
-| Disable (default) | `pm disable-user` + `am force-stop` | Full block. The module restores the app with `pm enable`. Most launchers hide the icon. |
-| Soft stop | `am stop-app` | Stops the processes. The app can open again right away. |
-| Hard stop | `am force-stop` | Stops the app and blocks background starts until you open it. |
-| Suspend | `pm suspend` + `am force-stop` | Block with a grayed-out icon. The module restores the app with `pm unsuspend`. |
+| Method | Command | Behavior | Status while stopped |
+| --- | --- | --- | --- |
+| Disable (default) | `pm disable-user` + `am force-stop` | Full block. The module restores the app with `pm enable`. Most launchers hide the icon. | `Disabled` |
+| Soft stop | `am stop-app` | Stops the processes. The app can open again right away. | `Stopped`; `Active` while it runs |
+| Hard stop | `am force-stop` | Stops the app and blocks background starts until you open it. | `Stopped`; `Active` while it runs |
+| Suspend | `pm suspend` + `am force-stop` | Block with a grayed-out icon. The module restores the app with `pm unsuspend`. | `Suspended` |
 
-The method is global and can be overridden in the app card when its own rules are on. Disable and Suspend are stored in the module state and cleared by Unfreeze, on unlock, or when the app leaves the list. Soft and Hard are one-off stops.
+The method is global and can be overridden in the app card when its own rules are on. Disable and Suspend are stored in the module state and cleared by Unfreeze, on unlock, when the app leaves the list or by `Turn on stopped apps`. Soft and Hard are one-off stops. Soft stop leaves no persistent block, so there is nothing for `Turn on stopped apps` to undo in that mode; Hard stop sets Android's `stopped` flag, which the button clears.
 
 Each rule set (global, app, profile) allows one active stop rule: after exit or inactivity, or after screen off. Turning one on turns the other off.
 
@@ -56,14 +58,15 @@ Each rule set (global, app, profile) allows one active stop rule: after exit or 
 
 Requirements: Android 12–16, arm64, and a KernelSU-compatible root manager (KernelSU, OriginSU, KazeSU). The main profile works on its own; Quiet Mode needs an existing managed work profile. 32-bit builds are not provided.
 
-1. Download `wpctl-1.1.0.zip`.
+1. Download `wpctl-1.1.1.zip`.
 2. Install the ZIP in the root manager. KazeSU accepts the KernelSU format.
 3. Reboot so the manager applies the module at boot. For a manual `ksud` install without a reboot, run `/data/adb/modules/wpctl/bin/wpctl start`.
 4. Open the manager, go to Modules → Work Profile Controller → WebUI.
 
 ## Usage
 
-- Apps: global rules and the managed list. Edit opens the picker for adding and removing, with search by name or package, icons and multiple selection. The list is preloaded, so the sheet opens without waiting.
+- Apps: global rules, the managed list and two actions under the rules. `Apply to all` copies the global rules to every app. `Turn on stopped apps` restores apps stopped by the module: it enables disabled apps, unsuspends suspended ones and clears the hard-stop flag for enabled apps in the list. It is disabled when there is nothing to restore or the profile is off. Apps disabled or suspended outside the module are not touched.
+- Status on an app card is live: `Active` only while the app has a process; `Stopped` when it is enabled but not running; `Disabled` or `Suspended` when the system reports that state. A profile turned off shows `Deactivated`. Status is refreshed when you open or return to the WebUI and while the Apps or Profile tab is open. Edit opens the picker for adding and removing, with search by name or package, icons and multiple selection. The list is preloaded, so the sheet opens without waiting.
 - Profile: for the work profile, Quiet Mode state, manual on and off, inactivity and screen rules, auto-restore; for the main profile the tab explains that profile rules are unavailable.
 - Settings: theme, global automation switch, profile selection (main or work), backup as JSON (export and import), daemon state, diagnostics, log, recovery.
 
@@ -115,6 +118,7 @@ build.sh               reproducible ZIP build
 - Settings: `/data/adb/wpctl/config.json`, written atomically, with a `.bak` backup and flock.
 - Log: `/data/adb/wpctl/wpctl.log`, rotated at 256 KB, important events only by default.
 - Daemon: one process, one `timerfd(CLOCK_BOOTTIME_ALARM)` armed for the next timer, one child `logcat`. No `dumpsys` polling and no thread per timer.
+- Status: package state comes from `dumpsys package`; one `ps` scan per status request marks apps with a live process in the selected user. The daemon itself does not poll processes.
 - Crash safety: a freeze is recorded in the config before the system call. Android does not keep suspensions across reboots, so on start the daemon freezes again every app marked by the module and leaves suspensions made by anything else alone. Unfreeze on unlock then clears it, if enabled.
 
 ## Build
@@ -123,7 +127,7 @@ Rust with the `aarch64-linux-android` target, Android NDK 28.x, JDK 21 (`javac`)
 
 ```sh
 ./build.sh
-# output: dist/wpctl-1.1.0.zip
+# output: dist/wpctl-1.1.1.zip
 ```
 
 Override paths with `NDK`, `ANDROID_JAR`, `D8`, `JAVAC` and `CARGO`.
@@ -135,12 +139,11 @@ Nothing A001, Android 16, SDK 36, arm64, OriginSU/KernelSU 4.3.0. Emulator: Andr
 <details>
 <summary>Checks performed</summary>
 
-On the device:
+On the device (Nothing A001, Android 16):
 
-- ZIP install through `ksud`, daemon start, `service.sh`, `action.sh`;
+- ZIP install through `ksud`, daemon start, `service.sh`, `action.sh` (1.1.0);
 - adding an app and freezing or unfreezing it from the WebUI (`ru.vk.store`, `com.google.android.documentsui`);
-- four stop methods on the emulator: `soft`, `hard`, `disable` (`enabled=3` → `1`), `suspend` (`suspended=true`); removing from the list in disable mode restores `enabled=1`;
-- disable on the real phone: user 14 `enabled=3`, user 0 unchanged, unfreeze restored `enabled=1`;
+- disable on the phone: user 14 `enabled=3`, user 0 unchanged, unfreeze restored `enabled=1`;
 - edit mode in headless Chromium: existing marks, unmark, add new, Apply;
 - mutually exclusive rules: enabling both leaves after exit or inactivity on;
 - after-exit rule with 0 s and 10 s delays, timer cancelled on return to the app;
@@ -149,9 +152,10 @@ On the device:
 - Quiet Mode on and off from the WebUI; user 14 stops and starts;
 - input validation: a package with `;`, a negative delay and an unknown key are rejected;
 - idle resources: daemon about 3.8 MB RSS, `logcat` about 4.6 MB, two CPU ticks in 30 s (about 0.07% of one core);
-- daemon restart and `logcat` restart after `kill -9`.
+- daemon restart and `logcat` restart after `kill -9`;
+- 1.1.1 arm64 binary deployed to the phone, daemon restarted, read-only `status` checked on the main profile and against work user 14; no app state was changed.
 
-On the Android 16 emulator:
+On the Android 16 emulator (x86_64):
 
 - freeze 5 s after exit;
 - screen rule: freeze after screen off, unfreeze on unlock;
@@ -161,7 +165,14 @@ On the Android 16 emulator:
 - emulator reboot: the system drops suspension, and `service.sh` makes the daemon restore it from the module mark;
 - profile on after Quiet Mode: `pm suspend` is not applied to a stopped profile; after the profile starts, the daemon freezes marked apps again;
 - automatic scenario: screen off → Quiet Mode → screen on and unlock → profile on, app unfrozen;
-- `uninstall.sh` unfreezes apps in both profiles and removes `/data/adb/wpctl`; `restore.sh` unfreezes without the daemon.
+- `uninstall.sh` unfreezes apps in both profiles and removes `/data/adb/wpctl`; `restore.sh` unfreezes without the daemon;
+- 1.1.1 status and restore, checked through the CLI and the WebUI in headless Chromium bridged to the emulator:
+  - `Active` only with a live process; `Disabled`, `Suspended`, `Stopped` after the matching method; launching a soft- or hard-stopped app shows `Active` again;
+  - the same package (`com.android.calendar`) in user 0 and user 10 is detected separately: force-stopping the work copy kept the main one active;
+  - a work app disabled, suspended and hard-stopped by the module showed `Disabled`, `Suspended` and `Stopped`; disabling it through `pm disable-user` made it a foreign state;
+  - `restore-apps` restored the disable, suspend and hard-stop cases (3 apps), left the foreign-disabled app disabled and refused to run while the work profile was off;
+  - `Turn on stopped apps` was disabled when the profile was off or nothing was left to restore, and showed `Apps restored: 1` after restoring a disabled app;
+  - the English UI had no visible Cyrillic strings in the Apps, Profile, Settings, picker, detail, export/import and confirmation screens; all static Russian labels were checked against `lang.js`.
 
 </details>
 
@@ -169,13 +180,15 @@ On the Android 16 emulator:
 
 - Timers use `timerfd(CLOCK_BOOTTIME_ALARM)`, so the kernel wakes the device at the deadline during deep sleep. If a firmware restricts alarm timers or kills processes aggressively, a timer can fire late, on wake. This was not tested on battery in deep sleep.
 - Tested on Android 16 (SDK 36) on arm64, on the emulator and on a physical Nothing A001. Android 12–15, 32-bit ABIs and unusual firmware are untested.
-- The main profile is new in this version and was not run on a device: only the work profile was tested end to end.
+- The main profile was not tested end to end on a physical device; it was tested on the emulator, including isolation from the work profile.
 - The launcher and the keyboard of the main profile are not offered in the picker: disabling them leaves the device impossible to unlock.
 - Quiet Mode on Android 12–15 uses transaction codes from the matching AIDL branches; on a device only SDK 36 was checked.
 - Apps with a separate profile password can ask for confirmation when the profile is turned on. That is system behavior and is not bypassed.
 - Icons and labels are read through `app_process` (hidden API). An app whose icon cannot be resolved shows a letter.
 - Some system apps and apps with special roles can handle suspension poorly. The module leaves apps that are already suspended or disabled by the user alone.
 - Disable hides the icon in most launchers. That is a launcher limitation. A colored icon under a full block needs Zygisk or a launcher modification.
+- `Turn on stopped apps` restores enabled/unblocked state; it does not launch apps. An app brought back from Disable, Suspend or Hard stop shows `Stopped` until you open it. Soft stop leaves no persistent block, so the button does nothing for it.
+- Active detection matches the process name to the package (or `package:*`) and the process owner to the selected user (`u<id>_...`). An app whose process runs under another package name in a shared UID can show `Stopped` while the shared process is alive. Normal apps and work-profile apps are matched.
 - The WebUI uses the fixed path `/data/adb/modules/wpctl/bin/wpctl`; renaming the module folder is not supported.
 - Daemon autostart after a real reboot is tested on a KernelSU device: `service.sh` started it, and when `dumpsys user` was not ready yet at boot the daemon retried by itself and found both profiles 5 s later.
 - There is no automatic restart if the daemon dies, only a reboot, the action button or `wpctl start`. State stays consistent.
@@ -193,7 +206,7 @@ su
 sh /data/adb/modules/wpctl/restore.sh
 ```
 
-`restore-all` unfreezes only apps marked by the module, in both profiles, and turns the work profile on if the module turned it off. If the module folder is already gone, unfreeze by hand:
+`restore-apps` enables disabled apps, unsuspends suspended ones and clears the hard-stop flag for the selected profile, leaving apps disabled or suspended outside the module alone. `restore-all` unfreezes only apps marked by the module, in both profiles, and turns the work profile on if the module turned it off. If the module folder is already gone, unfreeze by hand:
 
 ```sh
 su
