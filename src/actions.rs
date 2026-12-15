@@ -43,17 +43,7 @@ pub fn remove(paths: &Paths, role: &str, user: i32, pkg: &str) -> Result<(), Str
     let mut cfg = Config::load_required(&paths.config())?;
     if let Some(app) = cfg.block(role).apps.get(pkg) {
         if app.frozen {
-            match app.applied.unwrap_or(Mode::Suspend) {
-                Mode::Disable => {
-                    let _ = sys::enable(user, pkg);
-                }
-                Mode::Suspend => {
-                    if sys::is_suspended(user, pkg).unwrap_or(false) {
-                        let _ = sys::unsuspend(user, pkg);
-                    }
-                }
-                _ => {}
-            }
+            thaw(user, pkg, app)?;
         }
     }
     cfg.block_mut(role).apps.remove(pkg);
@@ -67,6 +57,28 @@ pub struct Report {
     pub done: Vec<String>,
     pub failed: Vec<(String, String)>,
     pub error: Option<String>,
+}
+
+fn thaw(user: i32, pkg: &str, app: &App) -> Result<(), String> {
+    let mode = app.applied.unwrap_or(Mode::Suspend);
+    let Some(st) = sys::app_state(user, pkg)? else {
+        // Пустой dumpsys сам по себе не доказывает удаление пакета.
+        return if sys::installed(user)?.contains(pkg) {
+            Err(format!("не удалось прочитать состояние {}", pkg))
+        } else {
+            Ok(())
+        };
+    };
+    match mode {
+        Mode::Disable if st.enabled == 3 => sys::enable_cmd(user, pkg)?,
+        Mode::Suspend if st.suspended => sys::unsuspend_cmd(user, pkg)?,
+        _ => return Ok(()),
+    }
+    let after = sys::app_state(user, pkg)?.ok_or_else(|| format!("не удалось проверить {}", pkg))?;
+    if taken(Some(&after), mode) {
+        return Err(format!("система не сняла режим: {}", pkg));
+    }
+    Ok(())
 }
 
 fn taken(st: Option<&sys::AppState>, mode: Mode) -> bool {
@@ -88,6 +100,10 @@ fn candidates(cfg: &Config, role: &str, items: &[(String, Why)]) -> (Vec<(String
             failed.push((pkg.clone(), "приложение не в списке управления".into()));
             continue;
         };
+        if role == crate::config::MAIN && sys::protected(pkg) {
+            failed.push((pkg.clone(), "системный пакет профиля".into()));
+            continue;
+        }
         if app.frozen {
             continue;
         }
@@ -108,7 +124,7 @@ fn candidates(cfg: &Config, role: &str, items: &[(String, Why)]) -> (Vec<(String
 /// Убрать тех, кого уже выключили не мы: иначе разморозка снимет чужое состояние.
 fn applicable(plan: Vec<(String, Mode)>, states: &BTreeMap<String, sys::AppState>) -> Vec<(String, Mode)> {
     plan.into_iter()
-        .filter(|(pkg, mode)| !(mode.persistent() && taken(states.get(pkg), *mode)))
+        .filter(|(pkg, mode)| !mode.persistent() || (states.contains_key(pkg) && !taken(states.get(pkg), *mode)))
         .collect()
 }
 
@@ -159,6 +175,11 @@ pub fn freeze_many(paths: &Paths, role: &str, user: i32, items: &[(String, Why)]
             }
         }
     };
+    for pkg in &need_state {
+        if !states.contains_key(pkg) {
+            report.failed.push((pkg.clone(), "не удалось прочитать состояние пакета".into()));
+        }
+    }
     let plan = applicable(plan, &states);
     if plan.is_empty() {
         return report;
@@ -228,6 +249,10 @@ pub fn freeze_many(paths: &Paths, role: &str, user: i32, items: &[(String, Why)]
         }
         let e = errors.remove(pkg).unwrap_or_else(|| "система не применила режим".into());
         report.failed.push((pkg.clone(), e));
+        // force-stop мог завершиться ошибкой уже после успешного disable-user/suspend.
+        if !after.contains_key(pkg) || taken(after.get(pkg), *mode) {
+            continue;
+        }
         if let Some(app) = cfg.block_mut(role).apps.get_mut(pkg) {
             app.frozen = false;
             app.applied = None;
@@ -242,7 +267,7 @@ pub fn freeze_many(paths: &Paths, role: &str, user: i32, items: &[(String, Why)]
     report
 }
 
-/// Разморозка пачки: один запрос состояния, команды по одной, одна проверка и одна запись.
+/// Разморозка пачки: проверяем каждый пакет, сохраняем одной записью.
 pub fn unfreeze_many(paths: &Paths, role: &str, user: i32, pkgs: &[String]) -> Report {
     let mut report = Report::default();
     let Ok(_l) = ConfigLock::take(paths) else {
@@ -261,39 +286,9 @@ pub fn unfreeze_many(paths: &Paths, role: &str, user: i32, pkgs: &[String]) -> R
     if plan.is_empty() {
         return report;
     }
-    let states = match sys::app_states(user, &plan) {
-        Ok(s) => s,
-        Err(e) => {
-            report.error = Some(e);
-            return report;
-        }
-    };
-    let mut errors: BTreeMap<String, String> = BTreeMap::new();
-    for pkg in &plan {
-        let st = states.get(pkg);
-        let mut r = Ok(());
-        if st.map(|s| s.enabled >= 2).unwrap_or(false) {
-            r = sys::enable_cmd(user, pkg);
-        }
-        if r.is_ok() && st.map(|s| s.suspended).unwrap_or(false) {
-            r = sys::unsuspend_cmd(user, pkg);
-        }
-        if let Err(e) = r {
-            errors.insert(pkg.clone(), e);
-        }
-    }
-    // Одна проверка: что реально снялось. Без неё отметки не снимаем.
-    let after = match sys::app_states(user, &plan) {
-        Ok(a) => a,
-        Err(e) => {
-            report.error = Some(format!("проверка разморозки: {}", e));
-            return report;
-        }
-    };
     let mut changed = false;
     for pkg in &plan {
-        if after.get(pkg).map(|s| s.suspended || s.enabled >= 2).unwrap_or(false) {
-            let e = errors.remove(pkg).unwrap_or_else(|| "система не сняла режим".into());
+        if let Err(e) = thaw(user, pkg, &cfg.block(role).apps[pkg]) {
             report.failed.push((pkg.clone(), e));
             continue;
         }
@@ -355,30 +350,35 @@ pub fn restore_all(paths: &Paths, role: &str, user: i32) -> Result<(usize, bool)
     let _l = ConfigLock::take(paths)?;
     let mut cfg = Config::load_required(&paths.config())?;
     let mut n = 0;
-    {
-        let b = cfg.block_mut(role);
-        for (pkg, app) in b.apps.iter_mut() {
-            if !app.frozen {
-                continue;
-            }
-            let ok = match app.applied.unwrap_or(Mode::Suspend) {
-                Mode::Disable => sys::enable(user, pkg).is_ok(),
-                Mode::Suspend => !sys::is_suspended(user, pkg).unwrap_or(false) || sys::unsuspend(user, pkg).is_ok(),
-                _ => true,
-            };
-            if ok {
-                app.frozen = false;
-                app.applied = None;
-                n += 1;
-            }
+    let mut failed = Vec::new();
+    let b = cfg.block_mut(role);
+    for (pkg, app) in &mut b.apps {
+        if !app.frozen {
+            continue;
+        }
+        if let Err(e) = thaw(user, pkg, app) {
+            failed.push(format!("{}: {}", pkg, e));
+            continue;
+        }
+        app.frozen = false;
+        app.applied = None;
+        n += 1;
+    }
+    let mut quiet = false;
+    if b.quiet_owned {
+        match sys::quiet_get(user).and_then(|on| {
+            quiet = on;
+            if on { sys::quiet_set(user, false) } else { Ok(false) }
+        }) {
+            Ok(false) => b.quiet_owned = false,
+            Ok(true) => failed.push("не удалось включить рабочий профиль".into()),
+            Err(e) => failed.push(e),
         }
     }
-    let quiet = sys::quiet_get(user).unwrap_or(false);
-    if quiet && cfg.block(role).quiet_owned {
-        let _ = sys::quiet_set(user, false);
-        cfg.block_mut(role).quiet_owned = false;
-    }
     cfg.save(&paths.config())?;
+    if !failed.is_empty() {
+        return Err(failed.join("; "));
+    }
     Ok((n, quiet))
 }
 
@@ -392,7 +392,7 @@ pub fn reconcile(paths: &Paths, role: &str, user: i32) {
         }
     };
     let mut dirty = false;
-    let quiet = sys::quiet_get(user).unwrap_or(false);
+    let quiet = role == crate::config::WORK && sys::quiet_get(user).unwrap_or(true);
     if cfg.block(role).quiet_owned && !quiet {
         cfg.block_mut(role).quiet_owned = false;
         dirty = true;
@@ -408,10 +408,10 @@ pub fn reconcile(paths: &Paths, role: &str, user: i32) {
     let names: Vec<String> = marked.iter().map(|(p, _)| p.clone()).collect();
     let states = sys::app_states(user, &names).unwrap_or_default();
     for (pkg, mode) in &marked {
-        let st = states.get(pkg);
+        let Some(st) = states.get(pkg) else { continue };
         match mode {
             Mode::Disable => {
-                if st.map(|s| s.enabled >= 2).unwrap_or(false) {
+                if st.enabled >= 2 {
                     let _ = sys::force_stop(user, pkg);
                 } else if !quiet && sys::disable_cmd(user, pkg).is_ok() {
                     let _ = sys::force_stop(user, pkg);
@@ -419,7 +419,7 @@ pub fn reconcile(paths: &Paths, role: &str, user: i32) {
                 }
             }
             Mode::Suspend => {
-                if st.map(|s| s.suspended).unwrap_or(false) {
+                if st.suspended {
                     let _ = sys::force_stop(user, pkg);
                 } else if !quiet && sys::suspend_cmd(user, pkg).is_ok() {
                     let _ = sys::force_stop(user, pkg);
@@ -478,6 +478,34 @@ mod tests {
         // Пакет уже отключён человеком — это не наша заморозка.
         assert!(applicable(plan, &states(2, false)).is_empty());
         assert_eq!(applicable(vec![("com.a.b".into(), Mode::Disable)], &states(0, false)).len(), 1);
+    }
+
+    #[test]
+    fn unknown_state_and_protected_main_package_are_not_frozen() {
+        let plan = vec![("com.a.b".into(), Mode::Disable)];
+        assert!(applicable(plan, &BTreeMap::new()).is_empty());
+        let mut c = Config::default();
+        let pkg = "com.android.systemui".to_string();
+        c.block_mut(crate::config::MAIN).apps.insert(pkg.clone(), app(Mode::Disable, false));
+        let (plan, failed) = candidates(&c, crate::config::MAIN, &[(pkg, Why::Manual)]);
+        assert!(plan.is_empty());
+        assert_eq!(failed.len(), 1);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn unavailable_android_services_preserve_marks() {
+        let dir = std::env::temp_dir().join(format!("wpk-restore-{}", std::process::id()));
+        let paths = Paths { root: dir.clone(), data: dir.clone() };
+        let mut c = cfg(app(Mode::Suspend, true));
+        c.block_mut(WORK).quiet_owned = true;
+        c.save(&paths.config()).unwrap();
+        assert!(restore_all(&paths, WORK, 10).is_err());
+        assert!(remove(&paths, WORK, 10, "com.a.b").is_err());
+        let saved = Config::load_required(&paths.config()).unwrap();
+        assert!(saved.block(WORK).apps["com.a.b"].frozen);
+        assert!(saved.block(WORK).quiet_owned);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

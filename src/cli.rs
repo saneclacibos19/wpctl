@@ -76,20 +76,34 @@ fn after_save(paths: &Paths) {
     util::signal_daemon(paths, libc::SIGHUP);
 }
 
+fn check_restored(cfg: &Config) -> Result<(), String> {
+    for (role, b) in &cfg.profiles {
+        if b.quiet_owned || b.apps.values().any(|a| a.frozen) {
+            return Err(format!("{}: восстановление не завершено", role_label(role)));
+        }
+    }
+    Ok(())
+}
+
 /// Вернуть всё, что модуль изменил, в обоих профилях.
 fn restore_both(paths: &Paths) -> Result<(usize, bool), String> {
-    let users = sys::users().unwrap_or_default();
-    let (mut n, mut quiet, mut found) = (0usize, false, false);
+    let users = sys::users()?;
+    let (mut n, mut quiet) = (0usize, false);
+    let mut errors = Vec::new();
     for role in [config::MAIN, config::WORK] {
         let Some(user) = sys::resolve(role, &users) else { continue };
-        found = true;
-        let (k, q) = actions::restore_all(paths, role, user.id)?;
-        n += k;
-        quiet |= q;
+        match actions::restore_all(paths, role, user.id) {
+            Ok((k, q)) => {
+                n += k;
+                quiet |= q;
+            }
+            Err(e) => errors.push(e),
+        }
     }
-    if !found {
-        return Err("профили не найдены".into());
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
     }
+    check_restored(&Config::load_required(&paths.config())?)?;
     Ok((n, quiet))
 }
 
@@ -337,17 +351,22 @@ fn spawn_daemon(paths: &Paths) -> Result<i32, String> {
 }
 
 fn stop_daemon(paths: &Paths) -> Result<(), String> {
-    let _ = std::fs::write(paths.stopped(), b"");
+    paths.ensure()?;
+    std::fs::write(paths.stopped(), b"").map_err(|e| e.to_string())?;
     if let Some(pid) = util::daemon_pid(paths) {
         unsafe { libc::kill(pid, libc::SIGTERM) };
         for _ in 0..60 {
-            if util::daemon_pid(paths).is_none() {
+            if util::daemon_pid(paths) != Some(pid) {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        let _ = std::fs::remove_file(paths.pid());
+        if util::daemon_pid(paths) == Some(pid) {
+            if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let _ = std::fs::remove_file(paths.pid());
+        }
     }
     Ok(())
 }
@@ -663,16 +682,26 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
             }
             // Настройки привязаны к роли профиля, поэтому импорт на другом устройстве
             // ложится на его основной и рабочий профили.
+            let essential = sys::essentials();
+            for pkg in cfg.block(config::MAIN).apps.keys() {
+                if sys::protected(pkg) || essential.contains(pkg) {
+                    return fail(format!("{} — системный пакет профиля, отключать нельзя", pkg));
+                }
+            }
             take_settings(&mut cfg);
             // Сначала снимаем то, что модуль уже изменил в системе: иначе отметки
             // пропадут, а приложения останутся отключёнными без хозяина.
             if let Err(e) = restore_both(paths) {
-                util::log(paths, &format!("импорт без разморозки: {}", e));
+                return fail(e);
             }
             let _l = match util::ConfigLock::take(paths) {
                 Ok(l) => l,
                 Err(e) => return fail(e),
             };
+            // Между восстановлением и взятием замка демон мог заморозить пакет.
+            if let Err(e) = Config::load_required(&paths.config()).and_then(|c| check_restored(&c)) {
+                return fail(e);
+            }
             match cfg.save(&paths.config()) {
                 Ok(_) => {
                     after_save(paths);
@@ -717,6 +746,20 @@ mod tests {
         assert!(unhex("7").is_err());
         assert!(unhex("zz").is_err());
         assert!(unhex("").is_err());
+    }
+
+    #[test]
+    fn missing_profile_cannot_hide_unrestored_changes() {
+        let mut cfg = Config::default();
+        cfg.block_mut(config::WORK).quiet_owned = true;
+        assert!(check_restored(&cfg).is_err());
+        cfg.block_mut(config::WORK).quiet_owned = false;
+        let mut app = config::App::from_global(&Default::default());
+        app.frozen = true;
+        cfg.block_mut(config::MAIN).apps.insert("com.a.b".into(), app);
+        assert!(check_restored(&cfg).is_err());
+        take_settings(&mut cfg);
+        assert!(check_restored(&cfg).is_ok());
     }
 
     #[test]

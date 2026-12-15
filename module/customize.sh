@@ -51,6 +51,7 @@ chown -R 0:0 "$MODPATH"
 find "$MODPATH" -type d -exec chmod 0755 {} +
 find "$MODPATH" -type f -exec chmod 0644 {} +
 chmod 0755 "$MODPATH/bin/wpctl" "$MODPATH"/*.sh
+"$MODPATH/bin/wpctl" version >/dev/null || abort "! Cannot run wpctl / Не удалось запустить wpctl"
 mkdir -p "$DATA"
 chmod 0700 "$DATA"
 

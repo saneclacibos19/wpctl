@@ -164,6 +164,9 @@ pub fn quiet_set(user: i32, on: bool) -> Result<bool, String> {
 
 pub fn installed(user: i32) -> Result<BTreeSet<String>, String> {
     let o = run(PM, &["list", "packages", "--user", &user.to_string()])?;
+    if !o.status.success() {
+        return Err("не удалось получить список пакетов профиля".into());
+    }
     let mut set = BTreeSet::new();
     for line in String::from_utf8_lossy(&o.stdout).lines() {
         if let Some(p) = line.trim().strip_prefix("package:") {
@@ -223,44 +226,6 @@ pub fn launchers(user: i32) -> Result<Vec<String>, String> {
     Ok(set.into_iter().collect())
 }
 
-pub fn is_suspended(user: i32, pkg: &str) -> Result<bool, String> {
-    let o = run(DUMPSYS, &["package", pkg])?;
-    let text = out_of(&o);
-    let needle = format!("User {}:", user);
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with(&needle) {
-            for kv in t.split_whitespace() {
-                if let Some(v) = kv.strip_prefix("suspended=") {
-                    return Ok(v == "true");
-                }
-            }
-        }
-    }
-    Err("пакет не установлен в профиле".into())
-}
-
-pub fn enabled_state(user: i32, pkg: &str) -> Result<i32, String> {
-    let o = run(DUMPSYS, &["package", pkg])?;
-    let text = out_of(&o);
-    let needle = format!("User {}:", user);
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with(&needle) {
-            for kv in t.split_whitespace() {
-                if let Some(v) = kv.strip_prefix("enabled=") {
-                    return v.parse::<i32>().map_err(|_| "некорректное состояние пакета".to_string());
-                }
-            }
-        }
-    }
-    Err("пакет не установлен в профиле".into())
-}
-
-pub fn is_disabled(user: i32, pkg: &str) -> Result<bool, String> {
-    enabled_state(user, pkg).map(|v| v >= 2)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct AppState {
     pub enabled: i32,
@@ -279,18 +244,32 @@ fn parse_states(text: &str, user: i32) -> BTreeMap<String, AppState> {
             cur = rest.split(']').next();
         } else if t.starts_with(&needle) && t.contains("installed=") {
             let Some(pkg) = cur else { continue };
-            let mut st = AppState { enabled: 0, suspended: false };
+            if !t.split_whitespace().any(|kv| kv == "installed=true") {
+                continue;
+            }
+            let mut enabled = None;
+            let mut suspended = None;
             for kv in t.split_whitespace() {
                 if let Some(v) = kv.strip_prefix("enabled=") {
-                    st.enabled = v.parse().unwrap_or(0);
+                    enabled = v.parse().ok();
                 } else if let Some(v) = kv.strip_prefix("suspended=") {
-                    st.suspended = v == "true";
+                    suspended = v.parse().ok();
                 }
             }
-            out.insert(pkg.to_string(), st);
+            if let (Some(enabled), Some(suspended)) = (enabled, suspended) {
+                out.entry(pkg.to_string()).or_insert(AppState { enabled, suspended });
+            }
         }
     }
     out
+}
+
+pub fn app_state(user: i32, pkg: &str) -> Result<Option<AppState>, String> {
+    let o = run(DUMPSYS, &["package", pkg])?;
+    if !o.status.success() {
+        return Err(format!("не удалось прочитать состояние {}", pkg));
+    }
+    Ok(parse_states(&String::from_utf8_lossy(&o.stdout), user).remove(pkg))
 }
 
 /// Фактическое состояние нескольких пакетов. `dumpsys package` принимает только ОДИН
@@ -298,7 +277,9 @@ fn parse_states(text: &str, user: i32) -> BTreeMap<String, AppState> {
 pub fn app_states(user: i32, pkgs: &[String]) -> Result<BTreeMap<String, AppState>, String> {
     let mut out = BTreeMap::new();
     for pkg in pkgs {
-        out.extend(parse_states(&out_of(&run(DUMPSYS, &["package", pkg])?), user));
+        if let Some(st) = app_state(user, pkg)? {
+            out.insert(pkg.clone(), st);
+        }
     }
     Ok(out)
 }
@@ -394,24 +375,6 @@ pub fn force_stop(user: i32, pkg: &str) -> Result<(), String> {
     check(&run(AM, &["force-stop", "--user", &user.to_string(), pkg])?).map(|_| ())
 }
 
-pub fn enable(user: i32, pkg: &str) -> Result<(), String> {
-    enable_cmd(user, pkg)?;
-    if is_disabled(user, pkg).unwrap_or(false) {
-        Err("система не включила пакет".into())
-    } else {
-        Ok(())
-    }
-}
-
-pub fn unsuspend(user: i32, pkg: &str) -> Result<(), String> {
-    unsuspend_cmd(user, pkg)?;
-    if is_suspended(user, pkg).unwrap_or(false) {
-        Err("система не сняла приостановку пакета".into())
-    } else {
-        Ok(())
-    }
-}
-
 pub fn screen_keyguard() -> Result<(bool, bool), String> {
     let o = run(DUMPSYS, &["window"])?;
     let text = out_of(&o);
@@ -440,15 +403,18 @@ pub fn root() -> bool {
 
 pub fn top_activity() -> Option<(i32, u64, String)> {
     let o = run(DUMPSYS, &["activity", "activities"]).ok()?;
-    let text = String::from_utf8_lossy(&o.stdout);
+    parse_top_activity(&String::from_utf8_lossy(&o.stdout))
+}
+
+fn parse_top_activity(text: &str) -> Option<(i32, u64, String)> {
     for line in text.lines() {
         let Some(idx) = line.find("topResumedActivity=").or_else(|| line.find("mResumedActivity")) else {
             continue;
         };
         let rest = &line[idx..];
         let token = rest
-            .find('{')
-            .and_then(|b| rest[b + 1..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().ok())
+            .split_once('{')
+            .and_then(|(_, record)| u64::from_str_radix(record.split_whitespace().next()?, 16).ok())
             .unwrap_or(0);
         let Some(u) = rest.find(" u") else { continue };
         let after = &rest[u + 2..];
@@ -462,6 +428,12 @@ pub fn top_activity() -> Option<(i32, u64, String)> {
         }
     }
     None
+}
+
+#[test]
+fn activity_token_is_hexadecimal() {
+    assert_eq!(parse_top_activity("topResumedActivity=ActivityRecord{1af u10 com.foo/.Main t9}"),
+               Some((10, 431, "com.foo".into())));
 }
 
 #[cfg(test)]
@@ -485,6 +457,15 @@ mod tests {
         assert!(protected("android"));
         assert!(!protected("com.android.chrome"));
         assert!(!protected("com.android.provider"));
+    }
+
+    #[test]
+    fn incomplete_or_uninstalled_is_not_an_active_package() {
+        for fields in ["installed=false suspended=false enabled=0", "installed=true suspended=false",
+                       "installed=true enabled=0", "installed=true suspended=false enabled=?"] {
+            let text = format!("Package [com.a.b] (123):\n User 0: {}", fields);
+            assert!(parse_states(&text, 0).is_empty());
+        }
     }
 
     #[test]

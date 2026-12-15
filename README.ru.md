@@ -9,7 +9,7 @@ Root-модуль для Android, который управляет прилож
 [![KernelSU / OriginSU](https://img.shields.io/badge/root-KernelSU%20%2F%20OriginSU-6E56CF)](#установка)
 [![Rust](https://img.shields.io/badge/daemon-Rust-DEA584?logo=rust&logoColor=black)](#архитектура-и-файлы)
 
-**[Скачать wpctl-1.0.0.zip](dist/wpctl-1.0.0.zip)** · [Выпуск v1.0.0](https://github.com/saneclacibos19/wpctl/releases/tag/v1.0.0)
+**[Скачать wpctl-1.1.0.zip](dist/wpctl-1.1.0.zip)** · [Выпуск v1.1.0](https://github.com/saneclacibos19/wpctl/releases/tag/v1.1.0)
 
 ## Скриншоты
 
@@ -56,7 +56,7 @@ Root-модуль для Android, который управляет прилож
 
 Требования: Android 12–16, arm64 и root через KernelSU-совместимый менеджер (KernelSU, OriginSU, KazeSU). Основной профиль работает сам по себе; Quiet Mode требует существующий managed-профиль (Work). 32-битные сборки не предоставляются.
 
-1. Скачайте `wpctl-1.0.0.zip`.
+1. Скачайте `wpctl-1.1.0.zip`.
 2. Установите ZIP в менеджере root. KazeSU принимает формат KernelSU.
 3. Перезагрузите устройство, чтобы менеджер применил модуль при загрузке. При ручной установке через `ksud` без перезагрузки запустите `/data/adb/modules/wpctl/bin/wpctl start`.
 4. Откройте менеджер: «Модули» → Work Profile Controller → WebUI.
@@ -123,7 +123,7 @@ build.sh               воспроизводимая сборка ZIP
 
 ```sh
 ./build.sh
-# результат: dist/wpctl-1.0.0.zip
+# результат: dist/wpctl-1.1.0.zip
 ```
 
 Пути переопределяются переменными `NDK`, `ANDROID_JAR`, `D8`, `JAVAC` и `CARGO`.

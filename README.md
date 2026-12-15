@@ -9,7 +9,7 @@ A root module for Android that manages apps in the main and work profiles, and t
 [![KernelSU / OriginSU](https://img.shields.io/badge/root-KernelSU%20%2F%20OriginSU-6E56CF)](#installation)
 [![Rust](https://img.shields.io/badge/daemon-Rust-DEA584?logo=rust&logoColor=black)](#architecture-and-files)
 
-**[Download wpctl-1.0.0.zip](dist/wpctl-1.0.0.zip)** · [Release v1.0.0](https://github.com/saneclacibos19/wpctl/releases/tag/v1.0.0)
+**[Download wpctl-1.1.0.zip](dist/wpctl-1.1.0.zip)** · [Release v1.1.0](https://github.com/saneclacibos19/wpctl/releases/tag/v1.1.0)
 
 ## Screenshots
 
@@ -56,7 +56,7 @@ Each rule set (global, app, profile) allows one active stop rule: after exit or 
 
 Requirements: Android 12–16, arm64, and a KernelSU-compatible root manager (KernelSU, OriginSU, KazeSU). The main profile works on its own; Quiet Mode needs an existing managed work profile. 32-bit builds are not provided.
 
-1. Download `wpctl-1.0.0.zip`.
+1. Download `wpctl-1.1.0.zip`.
 2. Install the ZIP in the root manager. KazeSU accepts the KernelSU format.
 3. Reboot so the manager applies the module at boot. For a manual `ksud` install without a reboot, run `/data/adb/modules/wpctl/bin/wpctl start`.
 4. Open the manager, go to Modules → Work Profile Controller → WebUI.
@@ -123,7 +123,7 @@ Rust with the `aarch64-linux-android` target, Android NDK 28.x, JDK 21 (`javac`)
 
 ```sh
 ./build.sh
-# output: dist/wpctl-1.0.0.zip
+# output: dist/wpctl-1.1.0.zip
 ```
 
 Override paths with `NDK`, `ANDROID_JAR`, `D8`, `JAVAC` and `CARGO`.
