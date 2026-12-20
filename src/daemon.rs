@@ -44,6 +44,8 @@ enum Kind {
     StartupRetry,
     /// Вторая попытка выключить профиль, если первая не удалась.
     QuietRetry,
+    /// Повтор автоматического включения профиля после разблокировки.
+    RestoreRetry,
 }
 
 struct Timer {
@@ -87,6 +89,7 @@ struct Daemon {
     logcat: Option<Child>,
     pending: String,
     reapply_left: u8,
+    restore_left: u8,
     /// Почему закончился цикл: попадает в журнал перед выходом.
     stop: String,
 }
@@ -153,7 +156,7 @@ pub fn run(p: &Paths) -> i32 {
             return 1;
         }
     };
-    d.loop_();
+    let failed = d.loop_();
     // Причину остановки должен знать журнал: иначе супервизор перезапускает демон молча.
     util::log(p, &format!("демон остановлен: {:?}", d.stop));
     if let Some(mut c) = d.logcat.take() {
@@ -161,7 +164,11 @@ pub fn run(p: &Paths) -> i32 {
         let _ = c.wait();
     }
     remove_pid(p);
-    0
+    if failed {
+        1
+    } else {
+        0
+    }
 }
 
 impl Daemon {
@@ -172,23 +179,42 @@ impl Daemon {
         if let Some(e) = err {
             util::log(p, &format!("конфигурация: {}", e));
         }
-        let users = sys::users().unwrap_or_default();
-        let (screen_on, keyguard) = sys::screen_keyguard().unwrap_or((true, false));
         let mut d = Daemon {
             p: p.clone(),
             cfg,
-            st: [PState::new(Role::Main, &users), PState::new(Role::Work, &users)],
-            screen_on,
+            st: [PState::new(Role::Main, &[]), PState::new(Role::Work, &[])],
+            screen_on: true,
             screen_known: false,
-            keyguard,
+            keyguard: false,
             timers: Vec::new(),
             tfd: -1,
             sfd: -1,
             logcat: None,
             pending: String::new(),
             reapply_left: 0,
+            restore_left: 2,
             stop: String::new(),
         };
+        d.setup_signals()?;
+        d.tfd = unsafe { libc::timerfd_create(libc::CLOCK_BOOTTIME_ALARM, libc::TFD_CLOEXEC) };
+        if d.tfd < 0 {
+            d.tfd = unsafe { libc::timerfd_create(libc::CLOCK_BOOTTIME, libc::TFD_CLOEXEC) };
+        }
+        if d.tfd < 0 {
+            return Err(format!("timerfd: {}", std::io::Error::last_os_error()));
+        }
+        // Журнал запускаем до снимка состояния: разблокировка во время инициализации не потеряется.
+        d.spawn_logcat();
+        let users = sys::users().unwrap_or_default();
+        let (screen_on, keyguard) = sys::screen_keyguard().unwrap_or((true, false));
+        d.st = [PState::new(Role::Main, &users), PState::new(Role::Work, &users)];
+        d.screen_on = screen_on;
+        d.keyguard = keyguard;
+        if let Some(u) = sys::resolve(Role::Work.name(), &users) {
+            if let Err(e) = sys::quiet_verify(u.id, u.quiet) {
+                util::log(p, &format!("Quiet Mode: {}", e));
+            }
+        }
         for role in Role::ALL {
             let user = d.st[idx(role)].user;
             if user >= 0 {
@@ -201,15 +227,6 @@ impl Daemon {
                 d.st[idx(role)].last = Some((token, String::new(), pkg));
             }
         }
-        d.setup_signals()?;
-        d.tfd = unsafe { libc::timerfd_create(libc::CLOCK_BOOTTIME_ALARM, libc::TFD_CLOEXEC) };
-        if d.tfd < 0 {
-            d.tfd = unsafe { libc::timerfd_create(libc::CLOCK_BOOTTIME, libc::TFD_CLOEXEC) };
-        }
-        if d.tfd < 0 {
-            return Err(format!("timerfd: {}", std::io::Error::last_os_error()));
-        }
-        d.spawn_logcat();
         if d.retry_needed() || d.logcat.is_none() {
             d.add(Kind::StartupRetry, 5);
         }
@@ -220,12 +237,12 @@ impl Daemon {
                 d.st[0].user, d.st[1].user, screen_on, keyguard
             ),
         );
-        if d.screen_on {
-            if !d.keyguard {
-                d.unlock_actions();
-            } else {
-                d.schedule_idle_from_now();
-            }
+        if !d.screen_on {
+            d.schedule_screen_rules();
+        } else if !d.keyguard {
+            d.unlock_actions();
+        } else {
+            d.schedule_idle_from_now();
         }
         d.arm();
         Ok(d)
@@ -330,7 +347,7 @@ impl Daemon {
     }
 
     fn cancel_all(&mut self) {
-        self.timers.retain(|t| t.kind == Kind::LogcatRestart);
+        self.timers.retain(|t| matches!(t.kind, Kind::LogcatRestart | Kind::RestoreRetry));
     }
 
     fn cancel_work_timers(&mut self) {
@@ -440,15 +457,20 @@ impl Daemon {
         for (role, pkg, d) in app_rules {
             self.add(Kind::AppScreen(role, pkg), d);
         }
+        // OFF и ON могут прийти в одном чтении logcat, до следующего poll.
+        let now = util::now_boot_ns();
+        if self.timers.iter().any(|t| t.at <= now && matches!(t.kind, Kind::AppScreen(..) | Kind::ProfileScreen)) {
+            self.fire_due();
+        }
     }
 
-    fn loop_(&mut self) {
+    fn loop_(&mut self) -> bool {
         loop {
             // Модуль выключили в менеджере: снять всё, что модуль изменил, и выйти.
             if self.p.root.join("disable").exists() {
                 self.unwind();
                 self.stop = "модуль выключен".into();
-                return;
+                return false;
             }
             let mut fds = [
                 libc::pollfd { fd: self.logcat_fd(), events: libc::POLLIN, revents: 0 },
@@ -486,6 +508,7 @@ impl Daemon {
                 }
             }
         }
+        self.stop.starts_with("poll:")
     }
 
     /// 0 — сигнал на выход, -1 — обработка не требуется, иначе номер сигнала на выход.
@@ -578,7 +601,10 @@ impl Daemon {
     fn spawn_logcat(&mut self) {
         self.pending.clear();
         let mut cmd = Command::new("/system/bin/logcat");
-        cmd.args(["-b", "events", "-v", "brief", "-T", "1"])
+        // Не воспроизводить старые блокировки и разблокировки после перезапуска.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        cmd.args(["-b", "events", "-v", "brief", "-T"])
+            .arg(format!("{}.{:09}", now.as_secs(), now.subsec_nanos()))
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         unsafe {
@@ -607,7 +633,9 @@ impl Daemon {
             Some(Ev::Screen(on)) => self.handle_screen(on),
             Some(Ev::Resume(user, token, comp)) => self.handle_resume(user, token, &comp),
             Some(Ev::Stop(user, token, comp)) => self.handle_stop(user, token, &comp),
-            Some(Ev::Keyguard(showing, occluded)) => self.handle_keyguard(showing, occluded),
+            Some(Ev::Keyguard(showing, going_away, occluded)) => {
+                self.handle_keyguard(showing, going_away, occluded)
+            }
             None => {}
         }
     }
@@ -629,6 +657,7 @@ impl Daemon {
                 self.refresh_all();
             } else {
                 // unlock_actions сам обновляет состояние обоих профилей.
+                self.restore_left = 2;
                 self.unlock_actions();
             }
             self.schedule_idle_from_now();
@@ -644,17 +673,25 @@ impl Daemon {
         self.timers.retain(|t| !matches!(t.kind, Kind::AppScreen(_, _) | Kind::ProfileScreen));
     }
 
-    fn handle_keyguard(&mut self, showing: bool, occluded: bool) {
+    fn handle_keyguard(&mut self, showing: bool, going_away: bool, occluded: bool) {
+        // Иногда первое событие уже содержит showing=0. Не ждём dumpsys и конца анимации.
+        if self.screen_on && !occluded && (going_away || (!showing && self.keyguard)) {
+            let _ = self.restore_profile(false);
+        }
         if showing {
             self.keyguard = true;
             return;
         }
-        if occluded || !self.screen_on {
+        if occluded {
             return;
         }
         let was = self.keyguard;
         self.keyguard = false;
-        if was {
+        if !self.screen_on {
+            return;
+        }
+        if was || going_away {
+            self.restore_left = 2;
             if self.cfg.verbose {
                 util::log(&self.p, "устройство разблокировано");
             }
@@ -725,21 +762,48 @@ impl Daemon {
         }
     }
 
+    /// Включает профиль, выключенный автоматикой, без запроса пароля.
+    /// true — включать нечего или получилось.
+    fn restore_profile(&mut self, log_error: bool) -> bool {
+        let wi = idx(Role::Work);
+        if !self.cfg.enabled
+            || !self.cfg.block(WORK).profile.auto_restore
+            || !self.st[wi].quiet
+            || !self.cfg.block(WORK).quiet_owned
+            || self.st[wi].user < 0
+        {
+            return true;
+        }
+        match actions::set_quiet(&self.p, WORK, self.st[wi].user, false, false, true) {
+            Ok(false) => {
+                self.reload();
+                true
+            }
+            Ok(true) => {
+                self.st[wi].quiet = false;
+                // Запрос возвращается уже после запуска пользователя.
+                self.st[wi].running = true;
+                self.cfg.block_mut(WORK).quiet_owned = false;
+                util::log(&self.p, "профиль включён при разблокировке");
+                true
+            }
+            Err(e) => {
+                if log_error {
+                    util::log(&self.p, &format!("профиль не включён: {}", e));
+                }
+                false
+            }
+        }
+    }
+
     fn unlock_actions(&mut self) {
         self.refresh_all();
+        // Ручная заморозка через WebUI не шлёт SIGHUP: отметки frozen читаем с диска.
+        self.reload();
         let wi = idx(Role::Work);
-        if self.cfg.enabled && self.cfg.block(WORK).profile.auto_restore && self.st[wi].quiet && self.cfg.block(WORK).quiet_owned {
-            let user = self.st[wi].user;
-            if user >= 0 {
-                match actions::set_quiet(&self.p, WORK, user, false, false) {
-                    Ok(_) => {
-                        self.st[wi].quiet = false;
-                        self.cfg.block_mut(WORK).quiet_owned = false;
-                        util::log(&self.p, "профиль включён при разблокировке");
-                    }
-                    Err(e) => util::log(&self.p, &format!("профиль не включён: {}", e)),
-                }
-            }
+        if !self.restore_profile(true) && self.restore_left > 0 {
+            self.restore_left -= 1;
+            self.add(Kind::RestoreRetry, 1);
         }
         if self.cfg.enabled {
             for role in Role::ALL {
@@ -811,7 +875,7 @@ impl Daemon {
         if user < 0 || self.st[i].quiet {
             return;
         }
-        match actions::set_quiet(&self.p, WORK, user, true, true) {
+        match actions::set_quiet(&self.p, WORK, user, true, true, false) {
             Ok(_) => {
                 self.st[i].quiet = true;
                 self.cfg.block_mut(WORK).quiet_owned = true;
@@ -929,9 +993,15 @@ impl Daemon {
                         self.enable_quiet(true);
                     }
                 }
+                Kind::RestoreRetry => {
+                    if self.screen_on && !self.keyguard {
+                        self.unlock_actions();
+                    }
+                }
                 Kind::LogcatRestart => restart = true,
                 Kind::StartupRetry => {
                     let users = sys::users().unwrap_or_default();
+                    let mut found = false;
                     for role in Role::ALL {
                         let i = idx(role);
                         if self.st[i].user >= 0 {
@@ -945,10 +1015,15 @@ impl Daemon {
                         self.st[i].prev = None;
                         actions::reconcile(&self.p, role.name(), u.id);
                         util::log(&self.p, &format!("профиль найден: {} = {}", role.name(), u.id));
+                        found = true;
                     }
                     if self.logcat.is_none() {
                         self.spawn_logcat();
                         self.resync();
+                    }
+                    if found && self.screen_on && !self.keyguard {
+                        self.restore_left = 2;
+                        self.unlock_actions();
                     }
                     if self.retry_needed() || self.logcat.is_none() {
                         self.add(Kind::StartupRetry, 30);
@@ -960,14 +1035,8 @@ impl Daemon {
             self.spawn_logcat();
             self.resync();
         }
-        if want_quiet {
-            self.refresh(Role::Work);
-            let wi = idx(Role::Work);
-            if !self.st[wi].quiet {
-                self.enable_quiet(false);
-            }
-        }
-        for role in Role::ALL {
+        // Сохранить блокировки до Quiet Mode, иначе при включении пакеты снова доступны.
+        for role in [Role::Work, Role::Main] {
             let i = idx(role);
             if self.st[i].quiet || self.st[i].user < 0 {
                 continue;
@@ -984,21 +1053,28 @@ impl Daemon {
                 })
                 .map(|(_, pkg, why)| (pkg.clone(), *why))
                 .collect();
-            if items.is_empty() {
-                continue;
+            if !items.is_empty() {
+                self.freeze_due(role, &items);
             }
-            let r = actions::freeze_many(&self.p, role.name(), self.st[i].user, &items);
-            if let Some(e) = r.error {
-                util::log(&self.p, &format!("заморозка: {}", e));
-            }
-            for pkg in &r.done {
-                util::log(&self.p, &format!("заморожен по таймеру: {} ({})", pkg, role.name()));
-            }
-            for (pkg, e) in &r.failed {
-                util::log(&self.p, &format!("freeze {}: {}", pkg, e));
+            if want_quiet && role == Role::Work {
+                self.refresh(role);
+                self.enable_quiet(false);
             }
         }
         self.reload();
+    }
+
+    fn freeze_due(&self, role: Role, items: &[(String, Why)]) {
+        let r = actions::freeze_many(&self.p, role.name(), self.st[idx(role)].user, items);
+        if let Some(e) = r.error {
+            util::log(&self.p, &format!("заморозка: {}", e));
+        }
+        for pkg in &r.done {
+            util::log(&self.p, &format!("заморожен по таймеру: {} ({})", pkg, role.name()));
+        }
+        for (pkg, e) in &r.failed {
+            util::log(&self.p, &format!("freeze {}: {}", pkg, e));
+        }
     }
 }
 
@@ -1007,7 +1083,7 @@ enum Ev {
     Screen(bool),
     Resume(i32, u64, String),
     Stop(i32, u64, String),
-    Keyguard(bool, bool),
+    Keyguard(bool, bool, bool),
 }
 
 fn parse_line(line: &str) -> Option<Ev> {
@@ -1046,14 +1122,21 @@ fn parse_line(line: &str) -> Option<Ev> {
             }
         }
         "wm_set_keyguard_shown" => {
-            let f = brackets(msg);
-            if f.len() >= 5 {
-                let showing = f[1] == "1" || f[1] == "true";
-                let occluded = f[4] == "1" || f[4] == "true";
-                Some(Ev::Keyguard(showing, occluded))
-            } else {
-                None
-            }
+            let flag = |s: &str| match s {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
+            };
+            // Android 12 — без displayId, Android 13 — без occluded.
+            let fields = brackets(msg);
+            let (show, aod, away, covered) = match fields.as_slice() {
+                [s, a, g, _] => (s, a, g, false),
+                ["0", s, a, g, _] => (s, a, g, false),
+                ["0", s, a, g, o, ..] => (s, a, g, flag(o)?),
+                _ => return None,
+            };
+            let (show, aod, away) = (flag(show)?, flag(aod)?, flag(away)?);
+            Some(Ev::Keyguard(show || aod, away && !aod, covered))
         }
         _ => None,
     }
@@ -1093,14 +1176,32 @@ mod tests {
         );
         assert_eq!(
             parse_line("I/wm_set_keyguard_shown( 665): [0,0,0,1,0,setKeyguardShown]"),
-            Some(Ev::Keyguard(false, false))
+            Some(Ev::Keyguard(false, true, false))
         );
         assert_eq!(
             parse_line("I/wm_set_keyguard_shown( 665): [0,1,0,0,0,setKeyguardShown]"),
-            Some(Ev::Keyguard(true, false))
+            Some(Ev::Keyguard(true, false, false))
+        );
+        assert_eq!(
+            parse_line("I/wm_set_keyguard_shown( 665): [0,1,0,1,0,keyguardGoingAway]"),
+            Some(Ev::Keyguard(true, true, false))
         );
         assert_eq!(parse_line("I/auditd  ( 2879): unrelated"), None);
         assert_eq!(parse_line("garbage"), None);
+    }
+
+    #[test]
+    fn keyguard_formats_and_secondary_displays() {
+        for msg in ["[1,0,1,keyguardGoingAway]", "[0,1,0,1,keyguardGoingAway]",
+                    "[0,true,false,true,false,keyguardGoingAway]"] {
+            assert_eq!(parse_line(&format!("I/wm_set_keyguard_shown( 665): {msg}")),
+                       Some(Ev::Keyguard(true, true, false)));
+        }
+        for msg in ["[1,0,0,1,0,setKeyguardShown]", "[0,?,0,1,0,setKeyguardShown]"] {
+            assert_eq!(parse_line(&format!("I/wm_set_keyguard_shown( 665): {msg}")), None);
+        }
+        assert_eq!(parse_line("I/wm_set_keyguard_shown( 665): [0,0,1,0,0,setKeyguardShown]"),
+                   Some(Ev::Keyguard(true, false, false)));
     }
 
     #[test]
@@ -1125,11 +1226,30 @@ mod tests {
             st: [PState::new(Role::Main, &[]), PState::new(Role::Work, &[])],
             screen_on: true, screen_known: true, keyguard: false,
             timers: Vec::new(), tfd: -1, sfd: -1, logcat: None,
-            pending: String::new(), reapply_left: 0, stop: String::new(),
+            pending: String::new(), reapply_left: 0, restore_left: 2, stop: String::new(),
         };
         d.st[1].user = 10;
         d.cfg.block_mut(WORK).profile.inactive.on = true;
         d
+    }
+
+    #[test]
+    fn immediate_screen_rule_runs_before_wake_can_cancel_it() {
+        let mut d = test_daemon();
+        d.p.data = std::env::temp_dir().join(format!("wpctl-screen-{}", std::process::id()));
+        d.screen_on = false;
+        let b = d.cfg.block_mut(WORK);
+        b.global.screen.on = true;
+        b.profile.screen.on = true;
+        b.profile.screen.delay = 60;
+        b.apps.insert("com.example.app".into(), crate::config::App::from_global(&b.global));
+        d.schedule_screen_rules();
+        assert!(d.p.lock().exists());
+        assert_eq!(d.timers.len(), 1);
+        assert_eq!(d.timers[0].kind, Kind::ProfileScreen);
+        d.cancel_screen_timers();
+        assert!(d.timers.is_empty());
+        std::fs::remove_dir_all(d.p.data).unwrap();
     }
 
     #[test]

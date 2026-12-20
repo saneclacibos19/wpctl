@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
@@ -158,6 +158,7 @@ pub fn try_lock_daemon(p: &Paths) -> Result<Option<File>, String> {
         .create(true)
         .read(true)
         .write(true)
+        .custom_flags(libc::O_CLOEXEC)
         .open(p.daemon_lock())
         .map_err(|e| format!("{}: {}", p.daemon_lock().display(), e))?;
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

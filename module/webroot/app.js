@@ -74,15 +74,18 @@ function applyLangDom(root) {
   });
 }
 
+const disableEffect = {
+  tag: 'Полная блокировка',
+  works: ['Все процессы завершаются', 'Запуск заблокирован до разморозки', 'Блокировка сохраняется после перезагрузки', 'Данные и настройки сохраняются'],
+  off: ['Уведомления не приходят', 'Большинство лаунчеров скрывают иконку'],
+  back: 'Перед запуском разморозьте приложение в модуле или включите разморозку при разблокировке',
+};
 const MODES = [
   {
     id: 'disable',
     title: 'Отключение',
-    tag: 'Полная блокировка',
+    ...disableEffect,
     icon: 'i-lock',
-    works: ['Все процессы завершаются', 'Фоновая активность останавливается и выключается', 'Запуск заблокирован до разморозки', 'Данные и настройки сохраняются'],
-    off: ['Уведомления не приходят', 'Иконка может исчезнуть из лаунчера'],
-    back: 'Включение только через модуль',
   },
   {
     id: 'suspend',
@@ -96,11 +99,8 @@ const MODES = [
   {
     id: 'hard',
     title: 'Жёсткая остановка',
-    tag: 'Остановка до открытия',
+    ...disableEffect,
     icon: 'i-power',
-    works: ['Все процессы завершаются', 'Фоновые процессы не работают до ручного открытия', 'Данные и настройки сохраняются', 'Иконка остаётся на месте'],
-    off: ['Остановка действует, пока приложение закрыто', 'Запуск другим приложением', 'После открытия оно снова работает в фоне'],
-    back: 'Восстановление не нужно',
   },
   {
     id: 'soft',
@@ -394,8 +394,6 @@ function stateChip(app) {
   if (!app.installed) return `<span class="chip warn"><svg class="i"><use href="#i-alert"/></svg>${tr('нет')}</span>`;
   if (app.disabled) return `<span class="chip frozen"><svg class="i"><use href="#i-lock"/></svg>${tr('отключено')}</span>`;
   if (app.suspended) return `<span class="chip frozen"><svg class="i"><use href="#i-snow"/></svg>${tr('приостановлено')}</span>`;
-  // Активно только при живом процессе: после запуска soft/hard приложение снова активное,
-  // а без процесса оно остановлено, даже если приложение включено.
   if (app.running) return `<span class="chip good">${tr('активно')}</span>`;
   if (p.role === 'work' && p.quiet) return `<span class="chip mute">${tr('неактивно')}</span>`;
   return `<span class="chip mute">${tr('остановлено')}</span>`;
@@ -968,7 +966,7 @@ function askFreeze(pkg) {
       }
       await loadStatus(true);
       if (!r.changed) toast('Приложение уже выключено');
-      else toast(m.id === 'soft' || m.id === 'hard' ? 'Остановлено' : 'Заморожено');
+      else toast(m.id === 'soft' ? 'Остановлено' : 'Заморожено');
       return true;
     },
   });

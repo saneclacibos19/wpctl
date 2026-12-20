@@ -27,7 +27,7 @@ A root module for Android that manages apps in the main and work profiles, and t
 - After exit: freezes an app when it leaves the foreground, immediately or after a delay. The timer follows activity stops, not pauses, so dialogs, the notification shade, split screen and picture-in-picture do not count as leaving.
 - After screen off: freezes an app when the screen turns off, immediately or after a delay. Turning the screen on cancels a pending timer.
 - Four stop methods: Disable, Soft stop, Hard stop and Suspend.
-- Real status in the app list and in the app details: `Active` while the app has a live process, `Stopped` when it does not, `Disabled` or `Suspended` according to the system state. A soft- or hard-stopped app becomes `Active` again as soon as you launch it.
+- Real status in the app list and in the app details: `Active` while the app has a live process, `Stopped` when it does not, `Disabled` or `Suspended` according to the system state.
 - `Turn on stopped apps` next to `Apply to all`: enables apps disabled by the module, unsuspends suspended ones and clears Android's `stopped` flag for enabled apps in the list. Apps disabled or suspended outside the module are left alone.
 - Unfreeze on unlock: restores apps the module froze and leaves everything else alone.
 - Edit mode: adds apps of the current profile and removes managed ones in one pass, with search, icons and multiple selection.
@@ -43,14 +43,14 @@ A root module for Android that manages apps in the main and work profiles, and t
 | --- | --- | --- | --- |
 | Disable (default) | `pm disable-user` + `am force-stop` | Full block. The module restores the app with `pm enable`. Most launchers hide the icon. | `Disabled` |
 | Soft stop | `am stop-app` | Stops the processes. The app can open again right away. | `Stopped`; `Active` while it runs |
-| Hard stop | `am force-stop` | Stops the app and blocks background starts until you open it. | `Stopped`; `Active` while it runs |
+| Hard stop | `pm disable-user` + `am force-stop` | Same as Disable. The block survives reboots. Most launchers hide the icon. | `Disabled` |
 | Suspend | `pm suspend` + `am force-stop` | Block with a grayed-out icon. The module restores the app with `pm unsuspend`. | `Suspended` |
 
-The method is global and can be overridden in the app card when its own rules are on. Disable and Suspend are stored in the module state and cleared by Unfreeze, on unlock, when the app leaves the list or by `Turn on stopped apps`. Soft and Hard are one-off stops. Soft stop leaves no persistent block, so there is nothing for `Turn on stopped apps` to undo in that mode; Hard stop sets Android's `stopped` flag, which the button clears.
+You can override the global method in each app’s custom rules. The module records Hard stop as Disable. To keep an app blocked until you restore it manually, turn off `Unfreeze on unlock` in its active rules. Before launching it, open its card in the module and tap `Unfreeze`. Removing the app from the list or tapping `Turn on stopped apps` also clears the block. The same controls apply to Suspend. Only Soft stop is a one-off action.
 
 Each rule set (global, app, profile) allows one active stop rule: after exit or inactivity, or after screen off. Turning one on turns the other off.
 
-### About Disable and the icon
+### Disable, Hard stop and the icon
 
 `pm disable-user` cannot keep the colored icon without Zygisk or a launcher modification, because launchers filter disabled packages. The WebUI shows this warning next to the method. Suspend keeps a visible gray icon. The module re-enables a disabled package with `pm enable` on unfreeze or removal.
 
@@ -192,7 +192,7 @@ On the Android 16 emulator (x86_64):
 - The WebUI uses the fixed path `/data/adb/modules/wpctl/bin/wpctl`; renaming the module folder is not supported.
 - Daemon autostart after a real reboot is tested on a KernelSU device: `service.sh` started it, and when `dumpsys user` was not ready yet at boot the daemon retried by itself and found both profiles 5 s later.
 - There is no automatic restart if the daemon dies, only a reboot, the action button or `wpctl start`. State stays consistent.
-- Android does not keep suspensions across reboots. Frozen apps are frozen again when the daemon starts; if the module is disabled, they stay unfrozen after a reboot.
+- Android can drop suspensions on reboot. The daemon reapplies them at startup. Disable and Hard stop persist even if the daemon is off.
 
 ## Emergency recovery
 
@@ -211,6 +211,9 @@ sh /data/adb/modules/wpctl/restore.sh
 ```sh
 su
 # the profile user is listed in dumpsys user (parentId=0, MANAGED)
+# Disable or Hard stop (only for apps disabled by the module):
+pm enable --user 14 <package>
+# Suspend instead:
 pm unsuspend --user 14 <package>
 ```
 

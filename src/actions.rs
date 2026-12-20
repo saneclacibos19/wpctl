@@ -57,7 +57,7 @@ pub struct Report {
     pub done: Vec<String>,
     pub failed: Vec<(String, String)>,
     pub error: Option<String>,
-    /// Разовая остановка (soft/hard) выполнена, хотя отметки frozen у неё нет.
+    /// Мягкая остановка выполнена, хотя отметки frozen у неё нет.
     pub stopped: bool,
 }
 
@@ -118,7 +118,12 @@ fn candidates(cfg: &Config, role: &str, items: &[(String, Why)]) -> (Vec<(String
                 continue;
             }
         }
-        plan.push((pkg.clone(), cfg.effective_mode(role, pkg)));
+        // force-stop сам по себе допускает перезапуск. Запоминаем фактическую блокировку.
+        let mode = match cfg.effective_mode(role, pkg) {
+            Mode::Hard => Mode::Disable,
+            mode => mode,
+        };
+        plan.push((pkg.clone(), mode));
     }
     (plan, failed)
 }
@@ -189,12 +194,8 @@ pub fn freeze_many(paths: &Paths, role: &str, user: i32, items: &[(String, Why)]
     // Мягкие режимы только останавливают процессы; постоянные — если ещё не стоят.
     let mut apply: Vec<(String, Mode)> = Vec::new();
     for (pkg, mode) in plan {
-        if !mode.persistent() {
-            let r = match mode {
-                Mode::Soft => sys::stop_app(user, &pkg),
-                _ => sys::force_stop(user, &pkg),
-            };
-            match r {
+        if mode == Mode::Soft {
+            match sys::stop_app(user, &pkg) {
                 Ok(_) => {
                     report.stopped = true;
                     if cfg.verbose {
@@ -289,13 +290,51 @@ pub fn unfreeze_many(paths: &Paths, role: &str, user: i32, pkgs: &[String]) -> R
     if plan.is_empty() {
         return report;
     }
-    let mut changed = false;
+    let mut suspend_pkgs = Vec::new();
+    let mut single = Vec::new();
     for pkg in &plan {
+        let mode = cfg.block(role).apps[pkg].applied.unwrap_or(Mode::Suspend);
+        if mode == Mode::Suspend {
+            suspend_pkgs.push(pkg.clone());
+        } else {
+            single.push(pkg.clone());
+        }
+    }
+    let mut restored = Vec::new();
+    if !suspend_pkgs.is_empty() {
+        match sys::unsuspend_many(user, &suspend_pkgs) {
+            Ok(()) => match sys::app_states(user, &suspend_pkgs) {
+                Ok(states) => {
+                    for pkg in &suspend_pkgs {
+                        let ok = match states.get(pkg) {
+                            Some(st) => !st.suspended,
+                            None => sys::installed(user).map(|s| !s.contains(pkg)).unwrap_or(false),
+                        };
+                        if ok {
+                            report.done.push(pkg.clone());
+                            restored.push(pkg.clone());
+                        } else {
+                            report.failed.push((pkg.clone(), "система не сняла режим".into()));
+                        }
+                    }
+                }
+                // Если не удалось проверить пачкой, разбираем по одному.
+                Err(_) => single.extend(suspend_pkgs),
+            },
+            // Один проблемный пакет не должен мешать остальным.
+            Err(_) => single.extend(suspend_pkgs),
+        }
+    }
+    for pkg in &single {
         if let Err(e) = thaw(user, pkg, &cfg.block(role).apps[pkg]) {
             report.failed.push((pkg.clone(), e));
             continue;
         }
         report.done.push(pkg.clone());
+        restored.push(pkg.clone());
+    }
+    let mut changed = false;
+    for pkg in &restored {
         if let Some(app) = cfg.block_mut(role).apps.get_mut(pkg) {
             app.frozen = false;
             app.applied = None;
@@ -332,10 +371,23 @@ pub fn unfreeze(paths: &Paths, role: &str, user: i32, pkg: &str) -> Result<bool,
     }
 }
 
-pub fn set_quiet(paths: &Paths, role: &str, user: i32, on: bool, auto: bool) -> Result<bool, String> {
+pub fn set_quiet(
+    paths: &Paths,
+    role: &str,
+    user: i32,
+    on: bool,
+    auto: bool,
+    only_if_no_credential: bool,
+) -> Result<bool, String> {
     let _l = ConfigLock::take(paths)?;
     let mut cfg = Config::load_required(&paths.config())?;
-    let state = sys::quiet_set(user, on)?;
+    if !on && only_if_no_credential {
+        let b = cfg.block(role);
+        if !(cfg.enabled && b.profile.auto_restore && b.quiet_owned) {
+            return Ok(false);
+        }
+    }
+    let state = sys::quiet_set(user, on, only_if_no_credential)?;
     if state != on {
         return Err(if on {
             "не удалось выключить рабочий профиль".into()
@@ -371,7 +423,7 @@ pub fn restore_all(paths: &Paths, role: &str, user: i32) -> Result<(usize, bool)
     if b.quiet_owned {
         match sys::quiet_get(user).and_then(|on| {
             quiet = on;
-            if on { sys::quiet_set(user, false) } else { Ok(false) }
+            if on { sys::quiet_set(user, false, true) } else { Ok(false) }
         }) {
             Ok(false) => b.quiet_owned = false,
             Ok(true) => failed.push("не удалось включить рабочий профиль".into()),
@@ -532,6 +584,25 @@ mod tests {
     }
 
     #[test]
+    fn hard_stop_uses_persistent_disable_but_soft_remains_one_shot() {
+        let mut c = cfg(app(Mode::Hard, false));
+        let pkg = "com.a.b".to_string();
+        let items = [(pkg.clone(), Why::Exit)];
+        let (plan, failed) = candidates(&c, WORK, &items);
+        assert!(failed.is_empty());
+        assert_eq!(plan, [(pkg.clone(), Mode::Disable)]);
+        assert!(applicable(plan, &states(3, false)).is_empty());
+        let b = c.block_mut(WORK);
+        b.apps.get_mut(&pkg).unwrap().custom = false;
+        b.global.screen.on = true;
+        b.global.mode = Mode::Hard;
+        let screen = [(pkg.clone(), Why::Screen)];
+        assert_eq!(candidates(&c, WORK, &screen).0, [(pkg.clone(), Mode::Disable)]);
+        c.block_mut(WORK).global.mode = Mode::Soft;
+        assert_eq!(candidates(&c, WORK, &screen).0, [(pkg, Mode::Soft)]);
+    }
+
+    #[test]
     fn foreign_state_is_not_taken() {
         let c = cfg(app(Mode::Disable, false));
         let items = vec![("com.a.b".to_string(), Why::Manual)];
@@ -568,6 +639,22 @@ mod tests {
         let saved = Config::load_required(&paths.config()).unwrap();
         assert!(saved.block(WORK).apps["com.a.b"].frozen);
         assert!(saved.block(WORK).quiet_owned);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn auto_restore_rechecks_permissions_under_lock() {
+        let dir = std::env::temp_dir().join(format!("wpk-auto-restore-{}", std::process::id()));
+        let paths = Paths { root: dir.clone(), data: dir.clone() };
+        for (enabled, restore, owned) in [(false, true, true), (true, false, true), (true, true, false)] {
+            let mut c = Config::default();
+            c.enabled = enabled;
+            c.block_mut(WORK).profile.auto_restore = restore;
+            c.block_mut(WORK).quiet_owned = owned;
+            c.save(&paths.config()).unwrap();
+            assert_eq!(set_quiet(&paths, WORK, 10, false, false, true), Ok(false));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

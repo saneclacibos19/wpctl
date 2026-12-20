@@ -463,7 +463,7 @@ pub fn run(args: &[String], paths: &Paths) -> i32 {
             let Some(user) = sys::resolve(config::WORK, &users) else {
                 return fail("Рабочий профиль не найден");
             };
-            match actions::set_quiet(paths, config::WORK, user.id, quiet, false) {
+            match actions::set_quiet(paths, config::WORK, user.id, quiet, false, false) {
                 Ok(_) => {
                     after_save(paths);
                     out(json!({"ok": true}))

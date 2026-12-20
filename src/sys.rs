@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 const PM: &str = "/system/bin/pm";
 const AM: &str = "/system/bin/am";
@@ -89,11 +90,21 @@ pub fn resolve(role: &str, list: &[User]) -> Option<User> {
     }
 }
 
+static SDK: AtomicI32 = AtomicI32::new(0);
+
 pub fn sdk() -> i32 {
-    run(GETPROP, &["ro.build.version.sdk"])
+    let cached = SDK.load(Ordering::Relaxed);
+    if cached > 0 {
+        return cached;
+    }
+    let v = run(GETPROP, &["ro.build.version.sdk"])
         .ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<i32>().ok())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if v > 0 {
+        SDK.store(v, Ordering::Relaxed);
+    }
+    v
 }
 
 /// Transaction codes follow IUserManager.aidl declaration order per release branch.
@@ -128,14 +139,28 @@ pub fn quiet_get(user: i32) -> Result<bool, String> {
     parcel_bool(&out_of(&o))
 }
 
-pub fn quiet_set(user: i32, on: bool) -> Result<bool, String> {
+static QUIET_OK: AtomicBool = AtomicBool::new(false);
+
+/// Один раз за процесс сверяет номера транзакций Quiet Mode с состоянием из dumpsys user.
+pub fn quiet_verify(user: i32, listed: bool) -> Result<(), String> {
+    if QUIET_OK.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if quiet_get(user)? != listed {
+        return Err(format!("Quiet Mode не подтверждён на этой прошивке (SDK {})", sdk()));
+    }
+    QUIET_OK.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn quiet_set(user: i32, on: bool, only_if_no_credential: bool) -> Result<bool, String> {
     let sdk = sdk();
     let (_, req) = quiet_codes(sdk).ok_or_else(|| format!("Android SDK {} не поддерживается", sdk))?;
     // Номер транзакции — догадка по версии. Если он не тот, запрос уйдёт в чужой
     // метод IUserManager, поэтому сначала сверяем чтение с dumpsys user.
-    let listed = users()?.into_iter().find(|u| u.id == user).map(|u| u.quiet).ok_or("профиль не найден")?;
-    if quiet_get(user)? != listed {
-        return Err(format!("Quiet Mode не подтверждён на этой прошивке (SDK {})", sdk));
+    if !QUIET_OK.load(Ordering::Relaxed) {
+        let listed = users()?.into_iter().find(|u| u.id == user).map(|u| u.quiet).ok_or("профиль не найден")?;
+        quiet_verify(user, listed)?;
     }
     let mut c = Command::new(SERVICE);
     c.args([
@@ -150,7 +175,8 @@ pub fn quiet_set(user: i32, on: bool) -> Result<bool, String> {
         &user.to_string(),
         "null",
         "i32",
-        "0",
+        // QUIET_MODE_DISABLE_ONLY_IF_CREDENTIAL_NOT_REQUIRED: не показывать запрос пароля.
+        if only_if_no_credential { "1" } else { "0" },
     ])
     .uid(1000)
     .gid(1000);
@@ -402,6 +428,14 @@ pub fn suspend_cmd(user: i32, pkg: &str) -> Result<(), String> {
 
 pub fn unsuspend_cmd(user: i32, pkg: &str) -> Result<(), String> {
     check(&run(PM, &["unsuspend", "--user", &user.to_string(), pkg])?).map(|_| ())
+}
+
+/// Снимает приостановку пачкой за один запуск pm.
+pub fn unsuspend_many(user: i32, pkgs: &[String]) -> Result<(), String> {
+    let u = user.to_string();
+    let mut args: Vec<&str> = vec!["unsuspend", "--user", &u];
+    args.extend(pkgs.iter().map(|p| p.as_str()));
+    check(&run(PM, &args)?).map(|_| ())
 }
 
 pub fn stop_app(user: i32, pkg: &str) -> Result<(), String> {
